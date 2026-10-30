@@ -58,6 +58,7 @@ from molvector.render import (
     DEFAULT_BASE,
     ATOMIC_MASSES,
     COVALENT_RADII,
+    atom_number_labels,
     Molecule,
     _kekule_orders,
 )
@@ -1755,6 +1756,7 @@ def render_chemvector(
     center: Optional[Tuple[float, float]] = None,
     ring_bonds: Optional[List[dict]] = None,
     label_boxes_out: Optional[Dict[int, Box]] = None,
+    atom_numbers: Optional[Dict[int, str]] = None,
 ) -> str:
     """
     Render *mol* (with a precomputed 2D layout) as an SVG string.
@@ -1802,6 +1804,8 @@ def render_chemvector(
     Each atom's label uses its own Atom.label_color / Atom.label_bold when
     set. *label_boxes_out*, if given, is filled with every drawn label's
     canvas box (x0, x1, y0, y1) by atom index — for hit-testing labels.
+    *atom_numbers* ({atom index: text}) puts a small number beside each
+    drawn atom, in the widest gap between its bonds.
     """
     dwg = svgwrite.Drawing("__mem__", size=(canvas_w, canvas_h))
     if not export_mode:
@@ -2218,6 +2222,39 @@ def render_chemvector(
     dwg.add(mask_group)
     dwg.add(text_group)
 
+    if atom_numbers:
+        num_group = dwg.g(id="chem_atom_numbers")
+        num_fs = font_size * 0.5
+        num_color = "#3d64a8" if lum >= 0.4 else "#8fb4e8"
+        for i in visible:
+            if i not in atom_numbers or i not in positions:
+                continue
+            x, y = to_canvas(i)
+            angles = sorted(a % (2 * math.pi) for a in bond_angles.get(i, []))
+            if not angles:
+                direction = -math.pi / 4   # upper right
+            else:
+                # Middle of the widest gap between consecutive bonds
+                gaps = [((angles[(k + 1) % len(angles)] - a) % (2 * math.pi) or 2 * math.pi, a)
+                        for k, a in enumerate(angles)]
+                gap, start = max(gaps)
+                direction = start + gap / 2
+            ux, uy = math.cos(direction), math.sin(direction)
+            box = label_box_by_atom.get(i)
+            if box:
+                # Out of the label's box along that direction
+                bx0, bx1, by0, by1 = box
+                tx = (bx1 if ux > 0 else -bx0) / abs(ux) if abs(ux) > 1e-6 else math.inf
+                ty = (by1 if uy > 0 else -by0) / abs(uy) if abs(uy) > 1e-6 else math.inf
+                dist = min(tx, ty) + num_fs * 0.45
+            else:
+                dist = num_fs * 0.9
+            nx, ny = x + ux * dist, y + uy * dist
+            num_group.add(dwg.text(
+                atom_numbers[i], insert=(nx, ny + num_fs * 0.35), text_anchor="middle",
+                font_size=f"{num_fs:.1f}", font_family=font_family, fill=num_color))
+        dwg.add(num_group)
+
 
     if not export_mode:
         dwg.add(dwg.text(
@@ -2456,6 +2493,7 @@ class ChemCanvas(QSvgWidget):
         self.show_carbon_labels = False
         self.show_hydrogens = False
         self.label_color_mode = "cpk"   # "cpk" | "black" — atom letter colors
+        self.atom_number_source: Optional[str] = None   # View > Show Atoms # (None: off)
         self.color_overrides: Dict[str, str] = {}
         self.planarity_tolerance = PLANARITY_TOLERANCE
         self.layout_mode = "match3d"   # "match3d" (atoms exactly where the 3D view has them) | "clean" (idealized depiction)
@@ -2702,6 +2740,8 @@ class ChemCanvas(QSvgWidget):
             export_mode=export_mode,
             ring_bonds=self.molecule.ring_bonds,
             label_boxes_out=None if export_mode else label_boxes,
+            atom_numbers=(atom_number_labels(self.molecule, self.atom_number_source)
+                          if self.atom_number_source is not None else None),
         )
         if not export_mode:
             self._label_boxes = label_boxes

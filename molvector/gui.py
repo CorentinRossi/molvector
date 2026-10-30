@@ -35,7 +35,7 @@ Measure mode (M):
 Menus:
   File          Open / Save As / Export SVG / Export View / Quick SVG Export / Quit
   Edit          Settings / Style / Shortcuts / Info / Edit Charge / InChI / Selection Mode / Build Mode / Align Mode
-  View          Reset View / Preset orientations / Overlay Settings
+  View          Reset View / Preset orientations / Show Atoms # / Overlay Settings
   Calculations  Generate G16 Input / Calculate Rotational Constants / Calculate Dipole Moment / Open Terminal / Calculation Results
   Build         Clean (also in the mode toolbar) / Undo / Redo / Optimize / Disable Bond Order
   Help          Open Test Molecule / About
@@ -94,6 +94,7 @@ from molvector.render import (
     center_positions, ATOMIC_MASSES, mulliken_gradient_color,
     spin_multiplicity, gaussian_atom_label,
     MULLIKEN_NEGATIVE_COLOR, MULLIKEN_ZERO_COLOR, MULLIKEN_POSITIVE_COLOR,
+    SEQUENTIAL_NUMBERING, atom_numberings, atom_number_labels,
 )
 from molvector.chemvector import (ChemCanvas, HAS_RDKIT, check_aromaticity, alt_click, ALT_CLICK_HINT,
                                   best_fit_plane_normal, face_plane_rotation)
@@ -4275,6 +4276,8 @@ class MoleculeCanvas(QSvgWidget):
         self.animation_amplitude: float = 0.0
         self.mulliken_legend: Optional[Tuple[float, float, str, str, str]] = None
         self.mulliken_legend_in_export: bool = False
+        # View > Show Atoms #: the numbering shown (see atom_number_labels), None: off
+        self.atom_number_source: Optional[str] = None
 
         self.dipole_arrow_3d: Optional[Tuple[np.ndarray, np.ndarray, float]] = None
         self.show_dipole_arrow: bool = False
@@ -4456,6 +4459,8 @@ class MoleculeCanvas(QSvgWidget):
             vectors=self.arrows if self._show_vectors else None,
             mulliken_legend=self.mulliken_legend,
             mulliken_legend_in_export=self.mulliken_legend_in_export,
+            atom_numbers=(atom_number_labels(self.molecule, self.atom_number_source)
+                          if self.atom_number_source is not None else None),
         )
         return result.encode("utf-8") if isinstance(result, str) else result
 
@@ -5896,6 +5901,7 @@ class MainWindow(QMainWindow):
         "preset_bc_plane": "1",
         "preset_ac_plane": "2",
         "preset_ab_plane": "3",
+        "atom_numbers": "",
         "overlay_settings": "",
         "g16_input": "",
         "rotational_constants": "",
@@ -6166,6 +6172,13 @@ class MainWindow(QMainWindow):
             self._shortcut_actions[key] = a
 
         view_menu.addSeparator()
+        act_atom_numbers = QAction("Show Atoms &#", self)
+        act_atom_numbers.setCheckable(True)
+        act_atom_numbers.toggled.connect(self._toggle_atom_numbers)
+        view_menu.addAction(act_atom_numbers)
+        self._act_atom_numbers = act_atom_numbers
+        self._shortcut_actions["atom_numbers"] = act_atom_numbers
+
         act_overlay = QAction("Overlay Settings", self)
         act_overlay.triggered.connect(self._edit_overlay)
         view_menu.addAction(act_overlay)
@@ -6807,6 +6820,11 @@ class MainWindow(QMainWindow):
         self._color_overrides = {}
         self._canvas.color_overrides = {}
         self._canvas.load_molecule(mol)
+        if self._act_atom_numbers.isChecked():
+            # The new molecule's own numbering; asked only on an interactive open
+            ask = not getattr(self, '_restoring_session', False)
+            source = self._choose_atom_numbering(ask=ask)
+            self._set_atom_number_source(SEQUENTIAL_NUMBERING if source is None else source)
         self._legend.update_for(mol, {})
         self._current_source = src
         self._current_path = path
@@ -7343,6 +7361,73 @@ class MainWindow(QMainWindow):
         close_btn.rejected.connect(dlg.reject)
         layout.addWidget(close_btn)
         dlg.exec()
+
+    def _toggle_atom_numbers(self, on: bool):
+        source = self._choose_atom_numbering() if on else None
+        if on and source is None:
+            # Chooser cancelled
+            self._act_atom_numbers.blockSignals(True)
+            self._act_atom_numbers.setChecked(False)
+            self._act_atom_numbers.blockSignals(False)
+        self._set_atom_number_source(source)
+        if source is not None:
+            self._status.showMessage(
+                "Showing atom numbers" + (f" ({source})" if source != SEQUENTIAL_NUMBERING else ""))
+
+    def _set_atom_number_source(self, source: Optional[str]):
+        for c in (self._canvas, self._chem_canvas):
+            c.atom_number_source = source
+            c.request_render()
+
+    def _choose_atom_numbering(self, ask: bool = True) -> Optional[str]:
+        """
+        The numbering Show Atoms # uses: the one the molecule's file
+        (calculation input/output, labels, PDB serials) gave, else the atoms'
+        order.  With several, a dialog picks (*ask*; else the first is used).
+        None if the dialog is cancelled.
+        """
+        mol = self._canvas.molecule
+        found = atom_numberings(mol) if mol is not None else []
+        if not found:
+            return SEQUENTIAL_NUMBERING
+        if len(found) == 1 or not ask:
+            return found[0][0]
+
+        def preview(nums) -> str:
+            shown = [f"{mol.atoms[i].element}{n}" for i, n in sorted(nums.items())[:8]]
+            return "  ".join(shown) + ("  …" if len(nums) > 8 else "")
+
+        sequential = {i: i + 1 for i in range(len(mol.atoms))}
+        options = list(found)
+        if all(nums != sequential for _, nums in found):
+            options.append((SEQUENTIAL_NUMBERING, sequential))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Atom Numbering")
+        dlg.setMinimumWidth(360)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("This molecule has several atom numberings. Show:"))
+        group = QButtonGroup(dlg)
+        for k, (name, nums) in enumerate(options):
+            radio = QRadioButton(name or "Sequential (current atom order)")
+            radio.setChecked(k == 0)
+            group.addButton(radio, k)
+            layout.addWidget(radio)
+            hint = QLabel(preview(nums))
+            hint.setStyleSheet("color: gray; font-size: 11px; margin-left: 22px;")
+            layout.addWidget(hint)
+
+        layout.addSpacing(6)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return options[group.checkedId()][0]
 
     def _edit_charge(self):
         mol = self._canvas.molecule
@@ -8397,6 +8482,8 @@ class MainWindow(QMainWindow):
         if isinstance(data, dict) and "molecule" in data:
             md = data["molecule"]
             atoms = [Atom(**a) for a in md.get("atoms", [])]
+            for a in atoms:
+                a.numbers = {str(k): int(v) for k, v in dict(a.numbers).items()}
             bonds = [Bond(**b) for b in md.get("bonds", [])]
             for b in bonds:
                 if not (0 <= b.i < len(atoms) and 0 <= b.j < len(atoms)):
@@ -8665,7 +8752,8 @@ class MainWindow(QMainWindow):
                         {"element": a.element, "x": a.x, "y": a.y, "z": a.z, "color": a.color,
                          **({"charge": a.charge} if a.charge else {}),
                          **({"label_color": a.label_color} if a.label_color else {}),
-                         **({"label_bold": a.label_bold} if a.label_bold is not None else {})}
+                         **({"label_bold": a.label_bold} if a.label_bold is not None else {}),
+                         **({"numbers": a.numbers} if a.numbers else {})}
                         for a in mol.atoms
                     ],
                     "bonds": [

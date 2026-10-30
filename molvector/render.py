@@ -275,6 +275,10 @@ class Atom:
     # Formal charge typed on the atom's label (Text tool, "NH_4^+"); setting
     # it shifts the molecule's total Molecule.charge by the same amount.
     charge: int = 0
+    # Numbers the file gave this atom, by source ("Gaussian input": 3, ...);
+    # they stay with the atom when others are added or deleted.  See
+    # atom_numberings / atom_number_labels.
+    numbers: Dict[str, int] = field(default_factory=dict)
 
     @property
     def pos(self) -> np.ndarray:
@@ -390,6 +394,37 @@ def base_element(sym: str) -> str:
     return ISOTOPES.get(sym, (sym, 0))[0]
 
 
+# Atom numbering "source" that numbers the atoms in their current order.
+SEQUENTIAL_NUMBERING = ""
+
+
+def atom_numberings(mol: "Molecule") -> List[Tuple[str, Dict[int, int]]]:
+    """
+    The distinct atom numberings the molecule's files gave (Atom.numbers),
+    as [(name, {atom index: number})].  Sources that number every atom the
+    same way are merged into one entry, their names joined by " / ".
+    """
+    by_numbers: Dict[tuple, List[str]] = {}
+    for src in dict.fromkeys(s for a in mol.atoms for s in a.numbers):
+        nums = {i: a.numbers[src] for i, a in enumerate(mol.atoms) if src in a.numbers}
+        by_numbers.setdefault(tuple(sorted(nums.items())), []).append(src)
+    return [(" / ".join(names), dict(key)) for key, names in by_numbers.items()]
+
+
+def atom_number_labels(mol: "Molecule", source: str = SEQUENTIAL_NUMBERING) -> Dict[int, str]:
+    """
+    {atom index: number text} for one numbering: SEQUENTIAL_NUMBERING (the
+    atoms' current order, from 1) or a name from atom_numberings.  Atoms the
+    source doesn't number (e.g. added since loading) get none; a source this
+    molecule doesn't have falls back to sequential.
+    """
+    if source != SEQUENTIAL_NUMBERING:
+        for name, nums in atom_numberings(mol):
+            if name == source:
+                return {i: str(n) for i, n in nums.items()}
+    return {i: str(i + 1) for i in range(len(mol.atoms))}
+
+
 def atomic_number(sym: str) -> int:
     """Atomic number of a Molvector symbol (isotopes included), 0 if unknown."""
     return _SYM_TO_Z.get(base_element(sym), 0)
@@ -403,12 +438,22 @@ def gaussian_atom_label(sym: str) -> str:
     return sym
 
 
+def _split_numbered_label(tok: str) -> Tuple[str, Optional[int]]:
+    """A numbered atom label as (element, number): "C12" -> ("C", 12);
+    anything else is returned unchanged with None."""
+    m = re.fullmatch(r"([A-Za-z]{1,2})(\d+)", tok)
+    if m:
+        return m.group(1), int(m.group(2))
+    return tok, None
+
+
 def _parse_gaussian_atom_label(tok: str) -> str:
     """Inverse of gaussian_atom_label; drops other per-atom options such as
-    Fragment=n ("C(Fragment=1)" -> "C")."""
+    Fragment=n ("C(Fragment=1)" -> "C") and a label's number ("C12" -> "C")."""
     if "(" not in tok:
-        return tok
+        return _split_numbered_label(tok)[0]
     el, opts = tok.split("(", 1)
+    el = _split_numbered_label(el)[0]
     m = re.search(r"\biso\s*=\s*(\d+)", opts, re.IGNORECASE)
     if m:
         return _ISOTOPE_LABEL.get((el, int(m.group(1))), el)
@@ -488,7 +533,11 @@ def parse_xyz(text: str, name: str = "molecule") -> Molecule:
     for line in lines[2:2 + n]:
         p = line.split()
         if len(p) >= 4:
-            atoms.append(Atom(p[0], float(p[1]), float(p[2]), float(p[3])))
+            elem, num = _split_numbered_label(p[0])
+            atom = Atom(elem, float(p[1]), float(p[2]), float(p[3]))
+            if num is not None:
+                atom.numbers["XYZ labels"] = num
+            atoms.append(atom)
     
     if not atoms:
         raise ValueError("No valid atoms found in XYZ.")
@@ -534,7 +583,11 @@ def parse_pdb(text: str, name: str = "PDB Molecule") -> Molecule:
                 else: elem = elem.capitalize()
                 
                 serial_to_idx[serial] = len(atoms)
-                atoms.append(Atom(elem, x, y, z))
+                atom = Atom(elem, x, y, z, numbers={"PDB serial": serial})
+                name_num = re.search(r"(\d+)$", atom_name)
+                if name_num:
+                    atom.numbers["PDB atom names"] = int(name_num.group(1))
+                atoms.append(atom)
             except (ValueError, IndexError):
                 continue
         
@@ -631,7 +684,12 @@ def parse_gaussian(text: str) -> Molecule:
                     if elem.isdigit() or (elem.startswith('-') and elem[1:].isdigit()):
                         z = int(elem)
                         elem = Z_TO_SYM.get(z, f"X{z}")
-                    mol.atoms.append(Atom(elem, float(p[1]), float(p[2]), float(p[3])))
+                    atom = Atom(elem, float(p[1]), float(p[2]), float(p[3]),
+                                numbers={"Gaussian input": len(mol.atoms) + 1})
+                    label_num = _split_numbered_label(p[0].split("(", 1)[0])[1]
+                    if label_num is not None:
+                        atom.numbers["Gaussian input labels"] = label_num
+                    mol.atoms.append(atom)
                 except ValueError:
                     pass
     
@@ -1051,12 +1109,19 @@ def parse_gaussian_log(text: str) -> Molecule:
     (thermochemistry, etc.).  Falls back to the legacy hand-written parser
     if cclib is unavailable or fails on this particular file.
     """
+    mol = None
     if _HAS_CCLIB:
         try:
-            return _parse_gaussian_log_cclib(text)
+            mol = _parse_gaussian_log_cclib(text)
         except Exception:
             pass  # fall through to legacy
-    return _parse_gaussian_log_legacy(text)
+    if mol is None:
+        mol = _parse_gaussian_log_legacy(text)
+    # Gaussian's center numbers (orientation tables, Mulliken charges, ...)
+    # follow the atoms' order in the output.
+    for i, a in enumerate(mol.atoms):
+        a.numbers["Gaussian output"] = i + 1
+    return mol
 
 
 def _parse_gaussian_log_legacy(text: str) -> Molecule:
@@ -2311,6 +2376,7 @@ def render_molecule(
     cached_grad_stops: Optional[Dict[str, list]] = None,
     mulliken_legend: Optional[Tuple[float, float, float, str, str, str]] = None,
     mulliken_legend_in_export: bool = False,
+    atom_numbers: Optional[Dict[int, str]] = None,
 ) -> str:
 
     rot = rot_matrix_override if rot_matrix_override is not None \
@@ -2588,6 +2654,10 @@ def render_molecule(
         else:
             gid  = ensure_grad(key)
             draw_list.append((az, 1, ("atom",ax,ay,ar,gid,base,dark,atom.element,is_sel)))
+        if atom_numbers and idx in atom_numbers:
+            # Right over its own atom (priority 2: not flipped for export), so
+            # atoms in front hide it as they hide the atom.
+            draw_list.append((az, 2, ("atom_number", ax, ay, ar, atom_numbers[idx])))
 
     # Add vectors (e.g. vibrational displacements)
     if vectors:
@@ -2810,6 +2880,18 @@ def render_molecule(
             else:  # "scaled"
                 molecule_group.add(dwg.circle(center=(ax,ay),r=ar*atom_border_scale,fill=dark,stroke="none"))
             molecule_group.add(dwg.circle(center=(ax,ay),r=ar,fill=f"url(#{gid})",stroke="none"))
+        elif kind == "atom_number":
+            _, ax, ay, ar, text = item
+            # Sized to the atom, white with a dark outline (an outlined copy
+            # under the fill — Qt's SVG renderer has no paint-order).
+            fs = max(8.0, min(ar * (1.0 if len(text) < 3 else 0.8), 28.0))
+            for stroke in (True, False):
+                molecule_group.add(dwg.text(
+                    text, insert=(ax, ay + fs * 0.35), text_anchor="middle",
+                    font_size=f"{fs:.1f}", font_family="Helvetica, Arial, sans-serif",
+                    font_weight="bold", fill="#ffffff",
+                    **({"stroke": "#000000", "stroke_width": f"{fs * 0.22:.1f}",
+                        "stroke_linejoin": "round", "stroke_opacity": 0.75} if stroke else {})))
         elif kind == "vector":
             _, x0, y0, x1, y1, col = item
             # Main line
