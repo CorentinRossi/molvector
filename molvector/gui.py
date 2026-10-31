@@ -35,7 +35,7 @@ Measure mode (M):
 Menus:
   File          Open / Save As / Export SVG / Export View / Quick SVG Export / Quit
   Edit          Settings / Style / Shortcuts / Info / Edit Charge / InChI / Selection Mode / Build Mode / Align Mode
-  View          Reset View / Preset orientations / Split View / Show Atoms # / Overlay Settings
+  View          Reset View / Preset orientations / Split View / Docking / Show Atoms # / Overlay Settings
   Calculations  Generate G16 Input / Calculate Rotational Constants / Calculate Dipole Moment / Open Terminal / Calculation Results
   Build         Clean (also in the mode toolbar) / Undo / Redo / Optimize / Disable Bond Order
   Help          Open Test Molecule / About
@@ -70,7 +70,7 @@ from PyQt6.QtCore import (
     QLoggingCategory,
 )
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QPalette, QFont, QCursor, QIcon, QPixmap, QImage, QPainter, QFontDatabase, QIconEngine, QPainterPath, QPdfWriter, QPageSize, QKeySequence, QDesktopServices, QTextCursor, QPen, QLinearGradient, QBrush
-from PyQt6.QtGui import QDrag
+from PyQt6.QtGui import QDrag, QMouseEvent
 from PyQt6 import sip
 
 try:
@@ -735,6 +735,10 @@ def _stylesheet(t: dict) -> str:
     QFrame#view_switch {{
         background:{t['PANEL_BG']}; border:1px solid {t['BORDER']}; border-radius:11px;
     }}
+    QFrame#dock_panel_header {{
+        background:{t['PANEL_BG']}; border-bottom:1px solid {t['BORDER']};
+    }}
+    QLabel#dock_panel_title {{ font-weight:bold; font-size:11px; }}
     QLabel#zoom_label {{
         color:{t['ACCENT']}; font-size:11px; padding:0 4px;
     }}
@@ -871,6 +875,69 @@ class ViewSwitch(QFrame):
         self._lbl_3d.setStyleSheet(dim_style if is_2d else active_style)
         self._lbl_2d.setStyleSheet(active_style if is_2d else dim_style)
         self._toggle.setChecked(is_2d)
+
+
+class _DockPanel(QFrame):
+    """
+    A docked tool window in the column beside the views: a slim header with
+    its title, Undock and Close above the window itself. Dragging the header
+    away undocks it (*draggedOut*, with the global cursor position).
+    """
+
+    undockRequested = pyqtSignal()
+    closeRequested = pyqtSignal()
+    draggedOut = pyqtSignal(QPoint)
+
+    def __init__(self, window: QWidget, parent=None):
+        super().__init__(parent)
+        self.setObjectName("dock_panel")
+        self.window_widget = window
+        self._press_pos: Optional[QPoint] = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self._header = QFrame()
+        self._header.setObjectName("dock_panel_header")
+        self._header.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        self._header.setToolTip("Drag away to undock")
+        self._header.installEventFilter(self)
+        hl = QHBoxLayout(self._header)
+        hl.setContentsMargins(8, 1, 2, 1)
+        hl.setSpacing(0)
+        self._title = QLabel(window.windowTitle())
+        self._title.setObjectName("dock_panel_title")
+        self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        hl.addWidget(self._title, 1)
+        for text, tip, signal in (("Undock", "Show as a separate window", self.undockRequested),
+                                  ("\u2715", "Close", self.closeRequested)):
+            btn = QToolButton()
+            btn.setText(text)
+            btn.setToolTip(tip)
+            btn.setAutoRaise(True)
+            btn.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+            btn.clicked.connect(signal)
+            hl.addWidget(btn)
+        lay.addWidget(self._header)
+        lay.addWidget(window, 1)
+
+    def set_title(self, title: str):
+        self._title.setText(title)
+
+    def eventFilter(self, obj, event):
+        if obj is self._header:
+            t = event.type()
+            if t == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._press_pos = event.globalPosition().toPoint()
+            elif (t == QEvent.Type.MouseMove and self._press_pos is not None
+                  and event.buttons() & Qt.MouseButton.LeftButton):
+                pos = event.globalPosition().toPoint()
+                if (pos - self._press_pos).manhattanLength() > 2 * QApplication.startDragDistance():
+                    self._press_pos = None
+                    self.draggedOut.emit(pos)
+                    return True
+            elif t == QEvent.Type.MouseButtonRelease:
+                self._press_pos = None
+        return super().eventFilter(obj, event)
 
 
 class ViewLinkButton(QAbstractButton):
@@ -6026,6 +6093,9 @@ class MainWindow(QMainWindow):
         "preset_ac_plane": "2",
         "preset_ab_plane": "3",
         "split_view": _mod("Ctrl+3"),
+        "dock_by_default": "",
+        "dock_all": "",
+        "undock_all": "",
         "atom_numbers": "",
         "overlay_settings": "",
         "g16_input": "",
@@ -6308,6 +6378,25 @@ class MainWindow(QMainWindow):
         view_menu.addAction(act_split)
         self._act_split_view = act_split
         self._shortcut_actions["split_view"] = act_split
+
+        # Docking: tool windows (Calculation Results, spectra, Terminal) in a
+        # tabbed panel beside the views instead of separate windows
+        self._docking_menu = view_menu.addMenu("&Docking")
+        self._docking_menu.aboutToShow.connect(self._fill_docking_menu)
+        act_dock_default = QAction("Open Windows &Docked", self)
+        act_dock_default.setCheckable(True)
+        act_dock_default.setToolTip("Open Calculation Results, spectra and the Terminal docked beside the views")
+        act_dock_default.toggled.connect(self._set_dock_tool_windows)
+        self._act_dock_default = act_dock_default
+        self._shortcut_actions["dock_by_default"] = act_dock_default
+        act_dock_all = QAction("Dock &All Windows", self)
+        act_dock_all.triggered.connect(lambda: [self._dock_window(d) for d in list(self._tool_windows)])
+        self._act_dock_all = act_dock_all
+        self._shortcut_actions["dock_all"] = act_dock_all
+        act_undock_all = QAction("&Undock All Windows", self)
+        act_undock_all.triggered.connect(lambda: [self._undock_window(d) for d in list(self._tool_windows)])
+        self._act_undock_all = act_undock_all
+        self._shortcut_actions["undock_all"] = act_undock_all
 
         act_atom_numbers = QAction("Show Atoms &#", self)
         act_atom_numbers.setCheckable(True)
@@ -6807,6 +6896,18 @@ class MainWindow(QMainWindow):
         for pane in self._panes:
             self._build_view_pane(pane)
 
+        # Docked tool windows, in a last column of the splitter
+        self._tool_windows: list = []   # open Calculation Results / spectrum / Terminal windows
+        self._dock_tool_windows = bool(paths.read_json(CONFIG_FILE, {}).get("dock_tool_windows", False))
+        # One panel per docked window (_DockPanel), stacked in a column
+        self._dock_panels: dict = {}   # tool window -> its panel
+        self._dock_area = QSplitter(Qt.Orientation.Vertical)
+        self._dock_area.setObjectName("dock_area")
+        self._dock_area.setChildrenCollapsible(False)
+        self._dock_area.setMinimumWidth(280)
+        self._dock_area.hide()
+        self._view_splitter.addWidget(self._dock_area)
+
         root.addWidget(self._view_splitter, 1)
 
         # Link / unlink the two views, on the seam between them (over the
@@ -6815,6 +6916,22 @@ class MainWindow(QMainWindow):
         self._link_btn.setChecked(True)
         self._link_btn.setToolTip("Unlink the two views, to show two molecules or move them apart")
         self._link_btn.toggled.connect(self._toggle_views_linked)
+
+        # Where a tool window dragged over the views would dock (see
+        # _on_tool_window_moved), shown while it is over it
+        self._dock_hint = QLabel("Release to dock", central)
+        self._dock_hint.setObjectName("dock_drop_hint")
+        self._dock_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._dock_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._dock_hint.setStyleSheet(
+            "#dock_drop_hint { background: rgba(0, 120, 215, 0.18); border: 2px solid palette(highlight);"
+            " border-radius: 6px; color: palette(highlight); font-weight: bold; }")
+        self._dock_hint.hide()
+        self._drag_window = None   # the tool window being dragged over the views
+        self._dock_drop_timer = QTimer(self)
+        self._dock_drop_timer.setSingleShot(True)
+        self._dock_drop_timer.setInterval(350)
+        self._dock_drop_timer.timeout.connect(self._finish_window_drag)
         self._view_splitter.splitterMoved.connect(lambda *_: self._place_link_button())
         self._view_splitter.installEventFilter(self)   # moved/resized: keep the link button on the seam
         self._show_view_panes()
@@ -6983,8 +7100,8 @@ class MainWindow(QMainWindow):
         else:
             self._set_active_pane(left)
         self._show_view_panes()
+        self._balance_splitter()
         if enabled:
-            self._view_splitter.setSizes([self._view_splitter.width() // 2] * 2)
             self._status.showMessage("Split View — click a view to make it the active one.")
         else:
             self._update_status_for_mode()
@@ -6998,6 +7115,209 @@ class MainWindow(QMainWindow):
                 canvas.resize(pane.frame.contentsRect().size())
                 canvas._render_timer.stop()
                 canvas._do_render()
+
+    def _balance_splitter(self, dock_width: Optional[int] = None):
+        """Share the splitter between the views (halves in Split View) and the
+        docked windows' column, which keeps its width (or *dock_width*)."""
+        sp = self._view_splitter
+        total = sp.width()
+        dock = 0
+        if not self._dock_area.isHidden():
+            dock = dock_width or self._dock_area.width()
+            dock = max(self._dock_area.minimumWidth(), min(dock, total - sp.minimumWidth()))
+        views = total - dock
+        left = views // 2 if self._split_view else views
+        sp.setSizes([left, views - left if self._split_view else 0, dock])
+
+    def _show_tool_window(self, dlg: QDialog):
+        """Show a tool window (Calculation Results, a spectrum, the Terminal):
+        docked beside the views when Open Windows Docked is on, else as a
+        window of its own. Either way it can be docked or undocked later."""
+        self._tool_windows.append(dlg)
+        dlg.finished.connect(lambda _result, d=dlg: self._on_tool_window_finished(d))
+        dlg.destroyed.connect(lambda *_args, d=dlg: self._forget_tool_window(d))
+        dlg.windowTitleChanged.connect(lambda title, d=dlg: self._retitle_docked(d, title))
+        dlg.installEventFilter(self)   # dragged over the views: docks (see _on_tool_window_moved)
+        dlg._left_dock_zone = True
+        if self._dock_tool_windows:
+            self._dock_window(dlg)
+        else:
+            dlg.show()
+
+    def _is_docked(self, dlg) -> bool:
+        return dlg in self._dock_panels
+
+    def _dock_window(self, dlg: QDialog):
+        """Move tool window *dlg* into a panel of the docked column beside
+        the views, below the ones already there."""
+        if self._is_docked(dlg):
+            dlg.setFocus()
+            return
+        dlg._float_geometry = dlg.saveGeometry() if dlg.isVisible() else None
+        dlg._float_min_size = dlg.minimumSize()
+        dlg.setMinimumSize(0, 0)   # sized by the column now
+        dlg.setWindowFlags(Qt.WindowType.Widget)
+        panel = _DockPanel(dlg)
+        panel.undockRequested.connect(lambda d=dlg: self._undock_window(d))
+        panel.closeRequested.connect(dlg.close)
+        panel.draggedOut.connect(lambda pos, d=dlg: self._on_dock_panel_dragged_out(d, pos))
+        self._dock_panels[dlg] = panel
+        self._dock_area.addWidget(panel)
+        n = self._dock_area.count()
+        self._dock_area.setSizes([self._dock_area.height() // n] * n)
+        dlg.show()
+        self._update_dock_area()
+
+    def _remove_dock_panel(self, dlg):
+        """Take *dlg*'s panel out of the docked column (the window itself is
+        left to the caller)."""
+        panel = self._dock_panels.pop(dlg, None)
+        if panel is not None and not sip.isdeleted(panel):   # gone with the window at quit
+            panel.hide()
+            panel.setParent(None)
+            panel.deleteLater()
+
+    def _undock_window(self, dlg: QDialog, at: Optional[QPoint] = None):
+        """Give docked tool window *dlg* back its own window — where it was,
+        or with its title bar under global point *at*."""
+        if not self._is_docked(dlg):
+            return
+        # Not docked again by dragging until it has been out of the drop area
+        dlg._left_dock_zone = False
+        dlg.setParent(self, Qt.WindowType.Dialog)   # out of its panel
+        self._remove_dock_panel(dlg)
+        dlg.setMinimumSize(getattr(dlg, "_float_min_size", QSize(0, 0)))
+        geometry = getattr(dlg, "_float_geometry", None)
+        if geometry is not None:
+            dlg.restoreGeometry(geometry)
+        else:
+            dlg.resize(dlg.sizeHint().expandedTo(dlg.minimumSize()))
+        if at is not None:
+            dlg.move(at - QPoint(dlg.width() // 2, 12))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        self._update_dock_area()
+
+    def _update_dock_area(self):
+        """Show the docked windows' column while it has windows."""
+        has_windows = bool(self._dock_panels)
+        if has_windows == (not self._dock_area.isHidden()):
+            return
+        self._dock_area.setVisible(has_windows)
+        self._balance_splitter(int(self._view_splitter.width() * 0.38) if has_windows else None)
+        self._place_link_button()
+
+    def _on_dock_panel_dragged_out(self, dlg: QDialog, global_pos: QPoint):
+        """A docked window's header dragged away: undock it under the cursor
+        and let the drag carry on moving its window."""
+        self._undock_window(dlg, at=global_pos)
+        handle = dlg.windowHandle()
+        if handle is not None:
+            handle.startSystemMove()   # not supported everywhere: it then just stays there
+
+    def _dock_zone(self) -> QRect:
+        """Where a dragged tool window docks (global coordinates): the docked
+        windows' column, or the right third of the views when there is none."""
+        if not self._dock_area.isHidden():
+            w = self._dock_area
+            return QRect(w.mapToGlobal(QPoint(0, 0)), w.size())
+        sp = self._view_splitter
+        third = sp.width() // 3
+        return QRect(sp.mapToGlobal(QPoint(sp.width() - third, 0)), QSize(third, sp.height()))
+
+    def _drag_cursor_pos(self) -> QPoint:
+        return QCursor.pos()
+
+    def _on_tool_window_moved(self, dlg: QDialog):
+        """A floating tool window moved: while Open Windows Docked is on,
+        dragging it over the drop area shows where it would dock, and it
+        docks once it is let go (or held still) there."""
+        if not self._dock_tool_windows or self._is_docked(dlg) or not dlg.isVisible():
+            return
+        zone = self._dock_zone()
+        inside = zone.contains(self._drag_cursor_pos())
+        if not inside:
+            dlg._left_dock_zone = True
+        if inside and dlg._left_dock_zone:
+            central = self.centralWidget()
+            self._dock_hint.setGeometry(QRect(central.mapFromGlobal(zone.topLeft()), zone.size()))
+            self._dock_hint.show()
+            self._dock_hint.raise_()
+            self._drag_window = dlg
+            self._dock_drop_timer.start()
+        else:
+            self._dock_hint.hide()
+            self._drag_window = None
+
+    def _finish_window_drag(self):
+        """The dragged window stopped over the drop area: dock it once the
+        mouse button is up (a title-bar drag may not report it; then the
+        pause is the drop)."""
+        dlg = self._drag_window
+        if dlg is None or dlg not in self._tool_windows or self._is_docked(dlg):
+            self._dock_hint.hide()
+            return
+        if not self._dock_zone().contains(self._drag_cursor_pos()):
+            self._dock_hint.hide()
+            self._drag_window = None
+            return
+        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            self._dock_drop_timer.start()   # still held: wait for the release
+            return
+        self._dock_hint.hide()
+        self._drag_window = None
+        self._dock_window(dlg)
+
+    def _on_tool_window_finished(self, dlg: QDialog):
+        """A tool window was closed: docked, its panel goes too."""
+        docked = self._is_docked(dlg)
+        self._forget_tool_window(dlg)   # takes its panel out
+        if docked and not dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose):
+            dlg.deleteLater()
+
+    def _forget_tool_window(self, dlg):
+        if dlg in self._tool_windows:
+            self._tool_windows.remove(dlg)
+        self._remove_dock_panel(dlg)   # deleted while docked: its empty panel goes
+        QTimer.singleShot(0, self._update_dock_area)
+
+    def _retitle_docked(self, dlg, title: str):
+        panel = self._dock_panels.get(dlg)
+        if panel is not None:
+            panel.set_title(title)
+
+    def _set_dock_tool_windows(self, docked: bool):
+        """View > Docking > Open Windows Docked (kept for next launch)."""
+        self._dock_tool_windows = docked
+        try:
+            _update_config({"dock_tool_windows": docked})
+        except OSError:
+            pass   # applies for this session
+
+    def _fill_docking_menu(self):
+        """View > Docking: the default, then one dock toggle per open window."""
+        menu = self._docking_menu
+        menu.clear()
+        self._act_dock_default.blockSignals(True)
+        self._act_dock_default.setChecked(self._dock_tool_windows)
+        self._act_dock_default.blockSignals(False)
+        menu.addAction(self._act_dock_default)
+        menu.addSeparator()
+        if not self._tool_windows:
+            none = menu.addAction("No Open Windows")
+            none.setEnabled(False)
+        for dlg in self._tool_windows:
+            act = menu.addAction(f"Dock {dlg.windowTitle()}")
+            act.setCheckable(True)
+            act.setChecked(self._is_docked(dlg))
+            act.toggled.connect(
+                lambda on, d=dlg: self._dock_window(d) if on else self._undock_window(d))
+        menu.addSeparator()
+        menu.addAction(self._act_dock_all)
+        menu.addAction(self._act_undock_all)
+        self._act_dock_all.setEnabled(any(not self._is_docked(d) for d in self._tool_windows))
+        self._act_undock_all.setEnabled(bool(self._dock_panels))
 
     def _share_history(self, pane: _ViewPane, source: _ViewPane):
         """Linked panes show one molecule, so they share its undo history and file."""
@@ -7295,7 +7615,7 @@ class MainWindow(QMainWindow):
         dlg.colorByCharge.connect(self._color_atoms_by_mulliken)
         dlg.clearAtomColors.connect(self._clear_paint)
         dlg.finished.connect(self._on_calculations_closed)
-        dlg.show()
+        self._show_tool_window(dlg)
 
     def _color_atoms_by_mulliken(self, range_min: float, range_max: float, center: float,
                                   neg_color: str, zero_color: str, pos_color: str,
@@ -7421,6 +7741,9 @@ class MainWindow(QMainWindow):
     def _open_terminal(self):
         if self._terminal_dialog is not None:
             try:
+                if self._is_docked(self._terminal_dialog):
+                    self._terminal_dialog.setFocus()
+                    return
                 if self._terminal_dialog.isVisible():
                     self._terminal_dialog.raise_()
                     self._terminal_dialog.activateWindow()
@@ -7433,7 +7756,7 @@ class MainWindow(QMainWindow):
             mol=self._canvas.molecule, parent=self,
         )
         self._terminal_dialog.destroyed.connect(lambda: self._on_terminal_destroyed())
-        self._terminal_dialog.show()
+        self._show_tool_window(self._terminal_dialog)
 
     def _on_terminal_destroyed(self):
         self._terminal_dialog = None
@@ -7482,7 +7805,7 @@ class MainWindow(QMainWindow):
         default_file = f"{safe_name}_ir_spectrum.txt"
         dlg = SpectrumDialog(x, y, "Frequency / cm-1", "Intensity (arb. units)", "IR Spectrum", meta, self)
         dlg.set_default_filename(default_file)
-        dlg.exec()
+        self._show_tool_window(dlg)
 
     def _view_uvvis_spectrum(self):
         mol = self._canvas.molecule
@@ -7494,7 +7817,7 @@ class MainWindow(QMainWindow):
         default_file = f"{safe_name}_uvvis_spectrum.txt"
         dlg = SpectrumDialog(x, y, "Wavelength / nm", "Oscillator Strength / f", "UV-Vis Spectrum", meta, self)
         dlg.set_default_filename(default_file)
-        dlg.exec()
+        self._show_tool_window(dlg)
 
     def _reset_state(self):
         self._canvas.arrows = None
@@ -9373,6 +9696,8 @@ class MainWindow(QMainWindow):
     # ── callbacks ─────────────────────────────────────────────────────────────
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Move and obj in getattr(self, "_tool_windows", ()):
+            self._on_tool_window_moved(obj)
         if (event.type() in (QEvent.Type.Resize, QEvent.Type.Move)
                 and obj is getattr(self, "_view_splitter", None)):
             QTimer.singleShot(0, self._place_link_button)   # once the panes have their new sizes
