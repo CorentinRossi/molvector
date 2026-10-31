@@ -35,7 +35,7 @@ Measure mode (M):
 Menus:
   File          Open / Save As / Export SVG / Export View / Quick SVG Export / Quit
   Edit          Settings / Style / Shortcuts / Info / Edit Charge / InChI / Selection Mode / Build Mode / Align Mode
-  View          Reset View / Preset orientations / Show Atoms # / Overlay Settings
+  View          Reset View / Preset orientations / Split View / Show Atoms # / Overlay Settings
   Calculations  Generate G16 Input / Calculate Rotational Constants / Calculate Dipole Moment / Open Terminal / Calculation Results
   Build         Clean (also in the mode toolbar) / Undo / Redo / Optimize / Disable Bond Order
   Help          Open Test Molecule / About
@@ -58,9 +58,9 @@ from PyQt6.QtWidgets import (
     QScrollArea, QToolBar, QMenu, QCheckBox, QTableWidget, QTableWidgetItem,
     QHeaderView, QTabWidget, QComboBox, QPlainTextEdit, QLineEdit,
     QButtonGroup, QRadioButton, QKeySequenceEdit, QToolButton,
-    QGraphicsOpacityEffect, QStackedWidget, QAbstractButton,
+    QGraphicsOpacityEffect, QAbstractButton,
     QStyle, QStyleOptionComboBox, QStylePainter, QListWidget, QListWidgetItem,
-    QTreeWidget, QTreeWidgetItem, QProgressBar,
+    QTreeWidget, QTreeWidgetItem, QProgressBar, QSplitter, QStackedLayout,
 )
 from PyQt6.QtSvgWidgets import QSvgWidget
 from PyQt6.QtSvg import QSvgRenderer
@@ -96,7 +96,7 @@ from molvector.render import (
     MULLIKEN_NEGATIVE_COLOR, MULLIKEN_ZERO_COLOR, MULLIKEN_POSITIVE_COLOR,
     SEQUENTIAL_NUMBERING, atom_numberings, atom_number_labels,
 )
-from molvector.chemvector import (ChemCanvas, HAS_RDKIT, check_aromaticity, alt_click, ALT_CLICK_HINT,
+from molvector.chemvector import (ChemCanvas, paint_svg_unscaled, HAS_RDKIT, check_aromaticity, alt_click, ALT_CLICK_HINT,
                                   best_fit_plane_normal, face_plane_rotation)
 from molvector import native_guard, paths
 
@@ -732,6 +732,9 @@ def _stylesheet(t: dict) -> str:
     QLabel#dim {{
         color:{t['FG_DIM']}; font-size:11px;
     }}
+    QFrame#view_switch {{
+        background:{t['PANEL_BG']}; border:1px solid {t['BORDER']}; border-radius:11px;
+    }}
     QLabel#zoom_label {{
         color:{t['ACCENT']}; font-size:11px; padding:0 4px;
     }}
@@ -775,11 +778,11 @@ def color_pixmap(hex_color: str, size: int = 22) -> QPixmap:
 
 class ViewModeToggle(QAbstractButton):
     """
-    A small two-state slider switch for the main toolbar — a pill thumb
-    slides between the two halves of a neutral-grey track (neither side
-    reads as the "activated"/highlighted one), animated rather than
-    snapping instantly. The "3D"/"2D" labels are drawn beside it (see
-    _build_toolbar), not on the switch itself.
+    A small two-state slider switch — a pill thumb slides between the two
+    halves of a neutral-grey track (neither side reads as the
+    "activated"/highlighted one), animated rather than snapping instantly.
+    The "3D"/"2D" labels are drawn beside it (see ViewSwitch), not on the
+    switch itself.
     """
 
     def __init__(self, parent=None):
@@ -834,6 +837,75 @@ class ViewModeToggle(QAbstractButton):
         )
         p.setBrush(QColor("#d8d8d8"))
         p.drawRoundedRect(thumb_rect, radius - 1.0, radius - 1.0)
+
+
+class ViewSwitch(QFrame):
+    """
+    The 3D/2D switch floating in the top left corner of a view pane: a
+    ViewModeToggle between "3D" and "2D" labels, the side of the view the
+    pane shows in bold. Each pane has its own, so Split View shows one per
+    pane. *clicked* carries the side clicked to (True: 2D); the window then
+    sets the switch to what the pane shows (set_2d).
+    """
+
+    clicked = pyqtSignal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("view_switch")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(9, 3, 9, 3)
+        lay.setSpacing(6)
+        self._lbl_3d, self._lbl_2d = QLabel("3D"), QLabel("2D")
+        self._toggle = ViewModeToggle()
+        self._toggle.clicked.connect(self.clicked)
+        lay.addWidget(self._lbl_3d)
+        lay.addWidget(self._toggle)
+        lay.addWidget(self._lbl_2d)
+        self.set_2d(False)
+        self.adjustSize()
+        self.move(8, 8)   # the pane's top left corner
+
+    def set_2d(self, is_2d: bool):
+        active_style, dim_style = "font-size: 11px; font-weight: bold;", "font-size: 11px; color: palette(mid);"
+        self._lbl_3d.setStyleSheet(dim_style if is_2d else active_style)
+        self._lbl_2d.setStyleSheet(active_style if is_2d else dim_style)
+        self._toggle.setChecked(is_2d)
+
+
+class ViewLinkButton(QAbstractButton):
+    """
+    The round chain button on the seam between the two Split View panes:
+    checked, the views are linked (two chain links hooked into each other),
+    unchecked they are independent (the links apart).
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setFixedSize(26, 26)
+
+    def sizeHint(self) -> QSize:
+        return QSize(26, 26)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        p.setPen(QPen(pal.color(QPalette.ColorRole.Mid), 1.0))
+        p.setBrush(pal.color(QPalette.ColorRole.Window))
+        p.drawEllipse(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        # Two links, each a rounded outline, hooked together or apart
+        color = pal.color(QPalette.ColorRole.Highlight) if self.isChecked() else pal.color(QPalette.ColorRole.Mid)
+        p.setPen(QPen(color, 1.8))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        w, h = 9.0, 6.0
+        off = 3.2 if self.isChecked() else 6.0
+        for sx in (-1, 1):
+            r = QRectF(cx + sx * off - w / 2, cy - h / 2, w, h)
+            p.drawRoundedRect(r, h / 2, h / 2)
 
 
 class ColorButton(QPushButton):
@@ -4473,7 +4545,7 @@ class MoleculeCanvas(QSvgWidget):
             self.update() # Force paintEvent for overlay
 
     def paintEvent(self, event):
-        super().paintEvent(event)
+        paint_svg_unscaled(self, self.background)
         draw_sel = self.selection_mode and self._sel_rect is not None and self._sel_rect.isValid()
         draw_bond = self.build_mode and self._bonding_from is not None and self._mouse_pos is not None and self.molecule
         draw_measure = self.measure_mode and self._measure_atoms and self.molecule
@@ -5872,7 +5944,59 @@ class NotificationContainer(QWidget):
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN WINDOW
 # ─────────────────────────────────────────────────────────────────────────────
+class _ViewPane:
+    """
+    One side of the view area: a 3D canvas and a 2D canvas of one molecule,
+    showing one of them, with that molecule's undo history and file. The
+    window acts on the active pane (its _canvas, _chem_canvas, _history, ...
+    are the active pane's); Split View shows a second one beside the first.
+    """
+
+    def __init__(self):
+        self.canvas = None          # MoleculeCanvas
+        self.chem_canvas = None     # ChemCanvas
+        self.frame = None           # the QFrame holding both, in the splitter
+        self.stack = None           # its QStackedLayout
+        self.switch = None          # its ViewSwitch
+        self.chem_mode = False      # showing the 2D view
+        self.chem_view_dirty = True
+        self.history = []           # list of deepcopied Molecule
+        self.redo_stack = []
+        self.current_source = "None"
+        self.current_path = ""
+        self.synced_rot = np.eye(3)   # the 3D camera at the last linked-view sync
+
+    def shown_canvas(self):
+        return self.chem_canvas if self.chem_mode else self.canvas
+
+
+def _active_pane_attr(name: str):
+    """A MainWindow attribute that is the active _ViewPane's *name*."""
+    return property(lambda self: getattr(self._active_pane, name),
+                    lambda self, value: setattr(self._active_pane, name, value))
+
+
 class MainWindow(QMainWindow):
+
+    _canvas = property(lambda self: self._active_pane.canvas)
+    _chem_canvas = property(lambda self: self._active_pane.chem_canvas)
+    _chem_mode = _active_pane_attr("chem_mode")
+    _chem_view_dirty = _active_pane_attr("chem_view_dirty")
+    _history = _active_pane_attr("history")
+    _redo_stack = _active_pane_attr("redo_stack")
+    _current_source = _active_pane_attr("current_source")
+    _current_path = _active_pane_attr("current_path")
+
+    # Display settings every pane's canvases share (see _sync_pane_style)
+    _STYLE_3D = ("atom_scale", "bond_width_px", "background", "bond_style", "bond_color",
+                 "atom_border_mode", "atom_border_scale", "atom_border_width", "color_overrides",
+                 "lighting_intensity", "light_position", "roughness", "show_axes",
+                 "show_principal_axes", "axes_position", "principal_axes_position", "_fast_render",
+                 "atom_number_source", "auto_adjust_h", "build_element", "_paint_color")
+    _STYLE_2D = ("background", "bond_color", "font_family", "bond_width_px", "font_size_px",
+                 "double_bond_gap_px", "show_carbon_labels", "show_hydrogens", "label_color_mode",
+                 "atom_number_source", "color_overrides", "planarity_tolerance", "auto_adjust_h",
+                 "build_element", "_paint_color", "bond_type", "snapping")
 
     DEFAULT_SHORTCUTS = {
         "open": _mod("Ctrl+O"),
@@ -5901,6 +6025,7 @@ class MainWindow(QMainWindow):
         "preset_bc_plane": "1",
         "preset_ac_plane": "2",
         "preset_ab_plane": "3",
+        "split_view": _mod("Ctrl+3"),
         "atom_numbers": "",
         "overlay_settings": "",
         "g16_input": "",
@@ -5935,12 +6060,16 @@ class MainWindow(QMainWindow):
     # (column, action id, key): given to saved configs once (_migrate_shortcuts).
     SHORTCUT_MIGRATIONS = [
         ("alt", "chem_mode", "Tab"),
+        ("primary", "split_view", _mod("Ctrl+3")),
     ]
 
     LAST_MOLECULE_FILE = paths.config_path("last_molecule.json")
 
     def __init__(self):
         super().__init__()
+        # The left view pane, and the right one Split View shows beside it
+        self._panes = [_ViewPane(), _ViewPane()]
+        self._active_pane = self._panes[0]
         self.setWindowTitle("Molvector — Molecule Viewer")
         self.resize(1080, 720)
         self._current_theme = "light"
@@ -6172,6 +6301,14 @@ class MainWindow(QMainWindow):
             self._shortcut_actions[key] = a
 
         view_menu.addSeparator()
+        act_split = QAction("&Split View", self)
+        act_split.setCheckable(True)
+        act_split.setToolTip("Show the 3D and 2D views side by side; the one clicked last is the active one")
+        act_split.toggled.connect(self._toggle_split_view)
+        view_menu.addAction(act_split)
+        self._act_split_view = act_split
+        self._shortcut_actions["split_view"] = act_split
+
         act_atom_numbers = QAction("Show Atoms &#", self)
         act_atom_numbers.setCheckable(True)
         act_atom_numbers.toggled.connect(self._toggle_atom_numbers)
@@ -6563,21 +6700,6 @@ class MainWindow(QMainWindow):
         tb_action("Clear All",      self._clear_molecule)
         tb.addSeparator()
 
-        # 3D / 2D view switch — a two-state slider rather than a plain
-        # checkbox, mirroring (and mirrored by) the "Chem View" menu action.
-        # "3D"/"2D" are written beside it rather than on the switch itself.
-        self._view_mode_lbl_3d = QLabel("3D")
-        self._view_mode_lbl_2d = QLabel("2D")
-        for lbl in (self._view_mode_lbl_3d, self._view_mode_lbl_2d):
-            lbl.setObjectName("view_mode_label")
-        tb.addWidget(self._view_mode_lbl_3d)
-        self._view_mode_toggle = ViewModeToggle()
-        self._view_mode_toggle.toggled.connect(self._toggle_chem_mode)
-        tb.addWidget(self._view_mode_toggle)
-        tb.addWidget(self._view_mode_lbl_2d)
-        self._update_view_mode_labels(False)
-        tb.addSeparator()
-
         # Zoom readout
         self._zoom_lbl = QLabel("100%")
         self._zoom_lbl.setFixedWidth(46)
@@ -6668,28 +6790,314 @@ class MainWindow(QMainWindow):
 
         root.addWidget(sidebar)
 
-        # Canvas stack: 3D molecule view + 2D "Chemvector" whiteboard view
-        self._view_stack = QStackedWidget()
+        # View panes (see _ViewPane) side by side: the left one alone, or
+        # both in Split View, each showing its 3D or its 2D view.
+        self._view_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._view_splitter.setChildrenCollapsible(False)
+        self._view_splitter.setHandleWidth(5)
+        self._view_splitter.setMinimumWidth(500)   # a single view's minimum, as a canvas alone has it
+        self._split_view = False
+        self._views_linked = True
+        self._split_used = False
+        # Coalesces updates of the other pane after the active one redrew
+        self._link_timer = QTimer(self)
+        self._link_timer.setSingleShot(True)
+        self._link_timer.setInterval(0)
+        self._link_timer.timeout.connect(self._sync_other_pane)
+        for pane in self._panes:
+            self._build_view_pane(pane)
 
-        self._canvas = MoleculeCanvas()
-        self._canvas.rotationChanged.connect(self._on_rotation_changed)
-        self._canvas.fileDropped.connect(self._load_and_display)
-        self._canvas.moleculeChanged.connect(self._on_structure_changed)
-        self._canvas.requestHistorySave.connect(self._save_history)
-        self._view_stack.addWidget(self._canvas)
+        root.addWidget(self._view_splitter, 1)
 
-        self._chem_canvas = ChemCanvas()
-        self._chem_canvas.fileDropped.connect(self._load_and_display)
-        self._chem_canvas.moleculeChanged.connect(self._on_chem_structure_changed)
-        self._chem_canvas.requestHistorySave.connect(self._save_history)
-        self._chem_canvas.viewChanged.connect(self._on_chem_view_changed)
-        self._chem_canvas.zoomChanged.connect(self._on_chem_zoom_changed)
-        self._view_stack.addWidget(self._chem_canvas)
+        # Link / unlink the two views, on the seam between them (over the
+        # splitter, not in it: a splitter makes a pane of every child)
+        self._link_btn = ViewLinkButton(central)
+        self._link_btn.setChecked(True)
+        self._link_btn.setToolTip("Unlink the two views, to show two molecules or move them apart")
+        self._link_btn.toggled.connect(self._toggle_views_linked)
+        self._view_splitter.splitterMoved.connect(lambda *_: self._place_link_button())
+        self._view_splitter.installEventFilter(self)   # moved/resized: keep the link button on the seam
+        self._show_view_panes()
 
-        self._chem_mode = False
-        self._chem_view_dirty = True
+    def _build_view_pane(self, pane: _ViewPane):
+        pane.canvas = MoleculeCanvas()
+        pane.chem_canvas = ChemCanvas()
 
-        root.addWidget(self._view_stack, 1)
+        def if_active(handler):
+            # Only the active pane drives the window (a pane updated from the
+            # other one by a linked sync says nothing).
+            return lambda *args: handler(*args) if pane is self._active_pane else None
+
+        pane.canvas.rotationChanged.connect(if_active(self._on_rotation_changed))
+        pane.canvas.moleculeChanged.connect(if_active(self._on_structure_changed))
+        pane.canvas.requestHistorySave.connect(if_active(self._save_history))
+        pane.chem_canvas.moleculeChanged.connect(if_active(self._on_chem_structure_changed))
+        pane.chem_canvas.requestHistorySave.connect(if_active(self._save_history))
+        pane.chem_canvas.viewChanged.connect(if_active(self._on_chem_view_changed))
+        pane.chem_canvas.zoomChanged.connect(if_active(self._on_chem_zoom_changed))
+
+        pane.frame = QFrame()
+        pane.frame.setObjectName("view_pane")
+        # Stacked, so the canvas not shown keeps the pane's size too and is
+        # drawn at the right size the moment it is switched to.
+        lay = QStackedLayout(pane.frame)
+        lay.setContentsMargins(0, 0, 0, 0)
+        pane.stack = lay
+        for canvas in (pane.canvas, pane.chem_canvas):
+            canvas.fileDropped.connect(lambda path: self._load_into_pane(pane, path))
+            canvas.installEventFilter(self)   # a click in Split View makes its pane the active one
+            canvas.request_render = self._hooked_render(pane, canvas.request_render)
+            # Half the canvases' own minimum width: two side by side then fit
+            # where one did, without Split View widening the window
+            canvas.setMinimumWidth(250)
+            lay.addWidget(canvas)
+        # The 3D/2D switch, floating over the pane's top left corner
+        pane.switch = ViewSwitch(pane.frame)
+        pane.switch.raise_()
+        pane.switch.clicked.connect(lambda to_2d: self._on_view_switch_clicked(pane, to_2d))
+        self._view_splitter.addWidget(pane.frame)
+
+    def _hooked_render(self, pane: _ViewPane, request_render):
+        """*request_render* of a canvas of *pane*, also bringing the other
+        pane up to date (style, and the view itself when linked) whenever the
+        active one redraws in Split View."""
+        def hooked(delay_ms: int = 0):
+            request_render(delay_ms)
+            if self._split_view and pane is self._active_pane:
+                self._link_timer.start()
+        return hooked
+
+    def _other_pane(self, pane: Optional[_ViewPane] = None) -> _ViewPane:
+        pane = pane or self._active_pane
+        return self._panes[1] if pane is self._panes[0] else self._panes[0]
+
+    def _pane_of(self, canvas) -> Optional[_ViewPane]:
+        for pane in self._panes:
+            if canvas is pane.canvas or canvas is pane.chem_canvas:
+                return pane
+        return None
+
+    def _active_canvas(self):
+        return self._active_pane.shown_canvas()
+
+    def _show_view_panes(self):
+        """Show the left pane alone, or both side by side in Split View with
+        the active one outlined in the highlight color; each pane its 3D or
+        its 2D view."""
+        for pane in self._panes:
+            pane.frame.setVisible(self._split_view or pane is self._panes[0])
+            pane.stack.setCurrentWidget(pane.shown_canvas())
+            pane.switch.raise_()   # setCurrentWidget raises the canvas over it
+            pane.switch.set_2d(pane.chem_mode)
+            if self._split_view:
+                color = "palette(highlight)" if pane is self._active_pane else "transparent"
+                pane.frame.setStyleSheet(f"#view_pane {{ border: 2px solid {color}; }}")
+            else:
+                pane.frame.setStyleSheet("")
+        self._link_btn.setVisible(self._split_view)
+        self._place_link_button()
+
+    def _place_link_button(self):
+        """Center the link button on the seam between the two panes."""
+        if not self._split_view:
+            return
+        btn, sp = self._link_btn, self._view_splitter
+        x = sp.x() + self._panes[0].frame.width() + sp.handleWidth() / 2 - btn.width() / 2
+        btn.move(int(round(x)), sp.y() + (sp.height() - btn.height()) // 2)
+        btn.raise_()
+
+    def _set_active_pane(self, pane: _ViewPane):
+        """Make *pane* the one the window acts on — its molecule in the
+        sidebar, the active mode (Build, Selection, ...) carried over to it."""
+        if pane is self._active_pane:
+            return
+        modes = [
+            (self._act_build_toggle, self._toggle_build_mode),
+            (self._act_select_toggle, self._toggle_selection_mode),
+            (self._act_align_toggle, self._toggle_align_mode),
+            (self._act_measure_toggle, self._toggle_measure_mode),
+        ]
+        was_active = [toggle for act, toggle in modes if act.isChecked()]
+        self._deactivate_all_modes()
+        self._sync_pane_style(pane)   # display settings changed while the other one was active
+        self._active_pane = pane
+        for toggle in was_active:
+            toggle(True)
+        self._refresh_pane_ui()
+        self._active_canvas().setFocus()
+
+    def _refresh_pane_ui(self):
+        """Show the active pane's molecule, zoom and view kind in the sidebar,
+        toolbar and menus."""
+        mol = self._canvas.molecule if self._canvas.molecule is not None else Molecule("", atoms=[])
+        self._update_info_panel(mol)
+        self._legend.update_for(mol, self._color_overrides)
+        pct = int(round(self._canvas._zoom * 100))
+        self._zoom_lbl.setText(f"{pct}%")
+        self._zoom_slider.blockSignals(True)
+        self._zoom_slider.setValue(pct)
+        self._zoom_slider.blockSignals(False)
+        self._act_chem_mode.setChecked(self._chem_mode)
+        self._chem_menu.menuAction().setVisible(self._chem_mode)
+        for act in self._build_2d_only_actions:
+            act.setVisible(self._chem_mode)
+        self._set_view_hint()
+        self._update_status_for_mode()
+        self._show_view_panes()
+
+    def _set_view_hint(self):
+        if self._chem_mode:
+            self._hint.setText("Drag  pan\nCtrl+drag  rotate\nScroll  zoom\nDouble-click  reset view")
+        else:
+            self._hint.setText("Drag  rotate\nRight-drag  pan\nShift+drag  rotate ard. bond\nScroll  zoom")
+
+    def _load_into_pane(self, pane: _ViewPane, path: str):
+        """A file dropped on a pane opens there."""
+        self._set_active_pane(pane)
+        self._load_and_display(path)
+
+    def _on_view_switch_clicked(self, pane: _ViewPane, to_2d: bool):
+        """A pane's 3D/2D switch was flipped: that pane shows its other view."""
+        self._set_active_pane(pane)
+        if to_2d != self._chem_mode:
+            self._toggle_chem_mode(to_2d)
+        self._show_view_panes()
+
+    def _toggle_split_view(self, enabled: bool):
+        if enabled == self._split_view:
+            return
+        self._split_view = enabled
+        self._act_split_view.setChecked(enabled)
+        left, right = self._panes
+        if enabled:
+            if not self._split_used:
+                # First time: the other kind of view beside the one shown
+                self._split_used = True
+                right.chem_mode = not left.chem_mode
+            self._sync_pane_style(right)
+            if self._views_linked:
+                self._share_history(right, left)
+                self._sync_linked(source=left)
+            elif right.chem_mode:
+                self._sync_chem_view(keep_view=True, pane=right)
+        else:
+            self._set_active_pane(left)
+        self._show_view_panes()
+        if enabled:
+            self._view_splitter.setSizes([self._view_splitter.width() // 2] * 2)
+            self._status.showMessage("Split View — click a view to make it the active one.")
+        else:
+            self._update_status_for_mode()
+        # Lay the panes out and draw them at their new sizes now: a deferred
+        # layout would first show the old picture at the old size.
+        self._view_splitter.refresh()
+        self._place_link_button()
+        for pane in self._panes:
+            if pane.frame.isVisible():
+                canvas = pane.shown_canvas()
+                canvas.resize(pane.frame.contentsRect().size())
+                canvas._render_timer.stop()
+                canvas._do_render()
+
+    def _share_history(self, pane: _ViewPane, source: _ViewPane):
+        """Linked panes show one molecule, so they share its undo history and file."""
+        pane.history, pane.redo_stack = source.history, source.redo_stack
+        pane.current_source, pane.current_path = source.current_source, source.current_path
+
+    def _toggle_views_linked(self, linked: bool):
+        """Link the two Split View panes (the right one takes the left one's
+        molecule and view, and they follow each other), or unlink them (each
+        keeps its own copy of the molecule and moves on its own)."""
+        if linked == self._views_linked:
+            return
+        self._views_linked = linked
+        left, right = self._panes
+        if linked:
+            self._link_btn.setToolTip("Unlink the two views, to show two molecules or move them apart")
+            self._share_history(right, left)
+            self._sync_linked(source=left)
+            self._status.showMessage("Views linked — the right view follows the left one.")
+        else:
+            import copy
+            self._link_btn.setToolTip("Link the two views: the right one follows the left one")
+            right.history, right.redo_stack = list(left.history), list(left.redo_stack)
+            if right.canvas.molecule is not None:
+                mol = copy.deepcopy(right.canvas.molecule)
+                right.canvas.molecule = mol
+                right.chem_canvas.molecule = mol
+            self._status.showMessage(
+                "Views unlinked — each view has its own molecule; open or drop a file on one to change it.")
+        self._link_btn.setChecked(linked)
+
+    def _sync_pane_style(self, pane: _ViewPane) -> bool:
+        """Give *pane*'s canvases the display settings of the active pane's
+        (settings are the same for every view); True if anything changed."""
+        src = self._active_pane
+        if pane is src:
+            return False
+        changed = False
+        for attrs, a, b in ((self._STYLE_3D, src.canvas, pane.canvas),
+                            (self._STYLE_2D, src.chem_canvas, pane.chem_canvas)):
+            for attr in attrs:
+                value = getattr(a, attr)
+                if getattr(b, attr) != value:
+                    setattr(b, attr, dict(value) if isinstance(value, dict) else value)
+                    changed = True
+        if pane.chem_canvas.layout_mode != src.chem_canvas.layout_mode:
+            pane.chem_canvas.set_layout_mode(src.chem_canvas.layout_mode)
+            changed = True
+        return changed
+
+    def _sync_other_pane(self):
+        """After the active pane redrew in Split View: the other one takes
+        its display settings, and, while linked, its molecule and view."""
+        if not self._split_view:
+            return
+        other = self._other_pane()
+        changed = self._sync_pane_style(other)
+        if self._views_linked:
+            self._sync_linked()
+        elif changed:
+            other.shown_canvas().request_render()
+
+    def _sync_linked(self, source: Optional[_ViewPane] = None):
+        """
+        Linked Split View: make the other pane show what *source* (the active
+        pane by default) shows — the same molecule, zoom, orientation and,
+        between two views of the same kind, pan. A 2D view stays flat, facing
+        the molecule's plane, beside a tilted 3D one; turned in its plane, it
+        turns the 3D one by the same amount, which keeps its tilt.
+        """
+        if not (self._split_view and self._views_linked):
+            return
+        src = source or self._active_pane
+        dst = self._other_pane(src)
+        mol = src.canvas.molecule
+        if dst.canvas.molecule is not mol:
+            dst.canvas.molecule = mol
+            dst.chem_view_dirty = True
+            self._share_history(dst, src)
+        dst.canvas.base_scale = src.canvas.base_scale
+
+        if src.chem_mode and not dst.chem_mode:
+            turn = src.canvas._rot @ src.synced_rot.T
+            dst.canvas._rot = turn @ dst.canvas._rot
+        elif dst.chem_mode and not src.chem_mode:
+            dst.canvas._rot = src.canvas._rot.copy()
+            dst.canvas._rot = self._plane_facing_rot(dst)
+        else:
+            dst.canvas._rot = src.canvas._rot.copy()
+        dst.canvas._zoom = dst.chem_canvas._zoom = src.canvas._zoom
+        if dst.chem_mode:
+            self._sync_chem_view(keep_view=True, pane=dst)
+            dst.chem_canvas._zoom = src.canvas._zoom   # a refit inside may have reset it
+        if src.chem_mode == dst.chem_mode:
+            dst.shown_canvas()._pan = src.shown_canvas()._pan.copy()
+        dst.shown_canvas().request_render()
+        src.synced_rot = src.canvas._rot.copy()
+        dst.synced_rot = dst.canvas._rot.copy()
+        if dst is self._active_pane:
+            self._refresh_pane_ui()   # the left pane led: the active one took its molecule
 
     # ── status bar ────────────────────────────────────────────────────────────
 
@@ -6732,8 +7140,9 @@ class MainWindow(QMainWindow):
             '</text>' 
             '</svg>'
         ).encode("ascii")
-        self._canvas.load(QByteArray(svg))
-        self._chem_canvas.load(QByteArray(svg))
+        for pane in self._panes:
+            pane.canvas.load(QByteArray(svg))
+            pane.chem_canvas.load(QByteArray(svg))
 
     # ── drag and drop ─────────────────────────────────────────────────────────
 
@@ -8186,6 +8595,8 @@ class MainWindow(QMainWindow):
         opened) refits it.
         """
         self._chem_view_dirty = True
+        if self._split_view and self._views_linked:
+            self._other_pane().chem_view_dirty = True   # the same molecule, changed
         if self._chem_mode:
             if reset_view:
                 self._face_molecule_plane()
@@ -8198,48 +8609,49 @@ class MainWindow(QMainWindow):
         the plane chosen with Align plane while it still applies, else the
         best-fit plane. The smallest turn is used, keeping the in-plane angle.
         """
-        mol = self._canvas.molecule
+        self._canvas._rot = self._plane_facing_rot()
+
+    def _plane_facing_rot(self, pane: Optional[_ViewPane] = None) -> np.ndarray:
+        """The 3D camera rotation of *pane* (the active one by default) turned
+        to face its molecule's plane (see _face_molecule_plane), or the camera
+        rotation as is if there is none."""
+        pane = pane or self._active_pane
+        mol = pane.canvas.molecule
         if mol is None or not mol.atoms:
-            return
-        plane = None if self._chem_view_dirty else self._chem_canvas._plane
+            return pane.canvas._rot.copy()
+        plane = None if pane.chem_view_dirty else pane.chem_canvas._plane
         normal = plane[0] if plane is not None else best_fit_plane_normal(mol)
         if normal is None:
-            return
-        self._canvas._rot = face_plane_rotation(np.asarray(normal, dtype=float), self._canvas._rot)
+            return pane.canvas._rot.copy()
+        return face_plane_rotation(np.asarray(normal, dtype=float), pane.canvas._rot)
 
-    def _sync_chem_view(self, force: bool = False, keep_view: bool = False):
-        """Push the current 3D molecule + appearance into the Chemvector canvas."""
-        self._chem_canvas.background = self._canvas.background
-        self._chem_canvas.color_overrides = dict(self._color_overrides)
+    def _sync_chem_view(self, force: bool = False, keep_view: bool = False,
+                        pane: Optional[_ViewPane] = None):
+        """Push the 3D molecule + appearance of *pane* (the active one by
+        default) into its Chemvector canvas."""
+        pane = pane or self._active_pane
+        canvas, chem = pane.canvas, pane.chem_canvas
+        chem.background = canvas.background
+        chem.color_overrides = dict(self._color_overrides)
         # Same scale (px per Angstrom) as the 3D view, so bonds match in length.
-        self._chem_canvas.base_scale = self._canvas.base_scale
-        if not force and not self._chem_view_dirty:
+        chem.base_scale = canvas.base_scale
+        if not force and not pane.chem_view_dirty:
             # Structure unchanged — just turn the existing 2D layout to match
             # wherever the 3D view has been rotated to.
-            self._chem_canvas.align_to_view(self._canvas._rot)
+            chem.align_to_view(canvas._rot)
             return
-        self._chem_canvas.load_molecule(
-            self._canvas.molecule, keep_view=keep_view, view_rot=self._canvas._rot)
-        self._chem_view_dirty = False
+        chem.load_molecule(canvas.molecule, keep_view=keep_view, view_rot=canvas._rot)
+        pane.chem_view_dirty = False
 
     def _on_chem_view_changed(self, rot):
         """The 2D view was turned (rotate / align) — give the 3D camera the same orientation."""
         self._canvas._rot = np.array(rot, dtype=float)
         self._canvas.request_render()
 
-    def _update_view_mode_labels(self, chem_mode: bool):
-        """Bold/brighten whichever of the "3D"/"2D" toolbar labels matches the active view."""
-        active_style = "font-weight: bold;"
-        dim_style = "color: palette(mid);"
-        self._view_mode_lbl_3d.setStyleSheet(dim_style if chem_mode else active_style)
-        self._view_mode_lbl_2d.setStyleSheet(active_style if chem_mode else dim_style)
-
     def _toggle_chem_mode(self, enabled: bool):
         self._chem_mode = enabled
         self._chem_menu.menuAction().setVisible(enabled)
         self._act_chem_mode.setChecked(enabled)
-        self._view_mode_toggle.setChecked(enabled)
-        self._update_view_mode_labels(enabled)
 
         build_was_active = self._act_build_toggle.isChecked()
         select_was_active = self._act_select_toggle.isChecked()
@@ -8256,8 +8668,8 @@ class MainWindow(QMainWindow):
             self._chem_canvas._pan = self._canvas._pan.copy()   # same framing as the 3D view
             # Draw it now, before it is shown — a deferred render would flash
             # the picture from before the shared zoom/orientation changed.
-            self._view_stack.setCurrentWidget(self._chem_canvas)
-            self._chem_canvas.resize(self._view_stack.size())   # render at the size it will be shown at
+            self._show_view_panes()
+            self._chem_canvas.resize(self._canvas.size())   # render at the size it will be shown at
             self._chem_canvas._render_timer.stop()
             self._chem_canvas._do_render()
             self._hint.setText("Drag  pan\nCtrl+drag  rotate\nScroll  zoom\nDouble-click  reset view")
@@ -8275,8 +8687,8 @@ class MainWindow(QMainWindow):
             # Zoom (and rotation) may have been changed from the 2D view while
             # this one was hidden — draw it with the current shared state.
             self._canvas._pan = self._chem_canvas._pan.copy()
-            self._view_stack.setCurrentWidget(self._canvas)
-            self._canvas.resize(self._view_stack.size())
+            self._show_view_panes()
+            self._canvas.resize(self._chem_canvas.size())
             self._canvas._render_timer.stop()
             self._canvas._do_render()
             self._hint.setText("Drag  rotate\nRight-drag  pan\nShift+drag  rotate ard. bond\nScroll  zoom")
@@ -8293,6 +8705,11 @@ class MainWindow(QMainWindow):
             self._toggle_align_mode(True)
         elif measure_was_active:
             self._toggle_measure_mode(True)
+
+        if self._split_view:
+            self._show_view_panes()
+            # The left view leads: the other one is fitted to it
+            self._sync_linked(source=self._panes[0])
 
     def _reset_chem_view(self):
         self._chem_canvas.reset_view()
@@ -8333,6 +8750,8 @@ class MainWindow(QMainWindow):
         """A 2D build-mode edit mutated the shared Molecule directly — refresh both views."""
         if self._canvas.molecule is None and self._chem_canvas.molecule is not None:
             self._canvas.molecule = self._chem_canvas.molecule   # first atom/text drawn on an empty 2D view
+        if self._split_view and self._views_linked:
+            self._other_pane().chem_view_dirty = True   # the same molecule, changed
         self._update_info_panel(self._canvas.molecule)
         self._canvas.request_render()
 
@@ -8518,7 +8937,7 @@ class MainWindow(QMainWindow):
         """Give labels, combo boxes and checkboxes in toolbars the toolbar-button font.
 
         macOS draws toolbar buttons in a smaller font than other widgets
-        (10pt vs 13pt), so "Element:", "Auto adjust H" and the 3D/2D labels
+        (10pt vs 13pt), so "Element:" and "Auto adjust H"
         stood out next to "Open" / "Save".  On Windows/Linux both are the
         same and this changes nothing.
         """
@@ -8954,6 +9373,13 @@ class MainWindow(QMainWindow):
     # ── callbacks ─────────────────────────────────────────────────────────────
 
     def eventFilter(self, obj, event):
+        if (event.type() in (QEvent.Type.Resize, QEvent.Type.Move)
+                and obj is getattr(self, "_view_splitter", None)):
+            QTimer.singleShot(0, self._place_link_button)   # once the panes have their new sizes
+        if event.type() == QEvent.Type.MouseButtonPress and getattr(self, "_split_view", False):
+            pane = self._pane_of(obj)
+            if pane is not None and pane is not self._active_pane:
+                self._set_active_pane(pane)   # the press then goes on to it
         if event.type() == QEvent.Type.MouseButtonDblClick and obj is self._zoom_slider:
             self._zoom_slider.setValue(100)
             return True
@@ -8966,7 +9392,7 @@ class MainWindow(QMainWindow):
         self._chem_canvas._zoom = z
         self._zoom_lbl.setText(f"{value}%")
         self._canvas.note_zoom_activity()
-        (self._chem_canvas if self._chem_mode else self._canvas).request_render(delay_ms=0)
+        self._active_canvas().request_render(delay_ms=0)
 
     def _on_chem_zoom_changed(self, zoom: float):
         """The 2D view was zoomed — mirror it onto the 3D camera and the slider."""

@@ -2912,8 +2912,13 @@ def render_molecule(
     dwg.add(molecule_group)
 
     if not export_mode:
+        # Bottom left (the top left holds the view's 3D/2D switch), right of
+        # the XYZ axes when they are drawn there too.
+        name_x = 16
+        if show_axes and axes_position.lower().replace(" ", "-") == "bottom-left":
+            name_x = 70
         dwg.add(dwg.text(
-            mol.name, insert=(16,26),
+            mol.name, insert=(name_x, canvas_h - 14),
             font_size=15,font_family="monospace",
             fill="#88ccff",opacity=0.75,
         ))

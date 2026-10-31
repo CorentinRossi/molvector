@@ -1545,6 +1545,46 @@ def _label_keepout(x: float, y: float, box: Box, font_size: float, lw: float) ->
             LABEL_BOND_GAP * font_size + lw / 2.0)   # + half the stroke: round caps reach that far
 
 
+# Extra clear space (in font sizes) the circle around an atom's letters
+# leaves beyond the letters' padded box — the room bonds keep from them.
+ATOM_MARK_PAD = 0.1
+
+
+def _element_mark_radius(elem: str, font_size: float) -> float:
+    """Radius of the circle around an atom's element letter(s), centered on
+    the atom: its selection / paint mark, and the edge bonds stop at."""
+    x0, x1, y0, y1 = _label_box(elem, font_size)
+    return max(x1 - x0, y1 - y0) / 2 + ATOM_MARK_PAD * font_size
+
+
+def _atom_label_keepouts(x: float, y: float, elem: str, box: Box, font_size: float,
+                         lw: float) -> List[KeepOut]:
+    """
+    The keep-outs of an atom's label: a circle around its element letters —
+    the circle its selection mark fills, so bonds end right at its edge —
+    and a rounded rectangle around the hidden-H part of the label beside
+    it, if any.
+    """
+    r = _element_mark_radius(elem, font_size) + lw / 2.0   # + half the stroke: round caps reach that far
+    kos = [(x, x, y, y, r)]   # a core rectangle shrunk to the atom point: a circle
+    x0, x1, y0, y1 = box
+    ex0, ex1, ey0, ey1 = _label_box(elem, font_size)
+    eps = 1e-6
+    if x1 > ex1 + eps:
+        h_box = (ex1, x1, y0, y1)        # "CH3"
+    elif x0 < ex0 - eps:
+        h_box = (x0, ex0, y0, y1)        # "H3C"
+    elif y1 > ey1 + eps:
+        h_box = (x0, x1, ey1, y1)        # H row stacked under
+    elif y0 < ey0 - eps:
+        h_box = (x0, x1, y0, ey0)        # H row stacked over
+    else:
+        h_box = None
+    if h_box is not None:
+        kos.append(_label_keepout(x, y, h_box, font_size, lw))
+    return kos
+
+
 def _keepout_excess(px: float, py: float, ko: KeepOut) -> float:
     """Distance from (px, py) to the keep-out's core rectangle, minus its radius (<= 0: inside)."""
     dx = max(ko[0] - px, 0.0, px - ko[1])
@@ -1590,7 +1630,7 @@ def _clip_to_keepouts(p0, p1, ko_start, ko_end):
     """
     Segment p0→p1 shortened so it starts outside *ko_start* (the label at
     its start) and ends outside *ko_end*; None if nothing is left. Each is
-    a KeepOut, a list of them (letters, then a charge placed apart), or None.
+    a KeepOut, a list of them (see _atom_label_keepouts; then a charge placed apart), or None.
     """
     s, e = 0.0, 1.0
     for ko in ([] if ko_start is None else [ko_start] if isinstance(ko_start, tuple) else ko_start):
@@ -1673,9 +1713,10 @@ def _draw_bond(dwg, group, ax, ay, bx, by, order: int, kind: str, apex_is_i: boo
         if ko_base is not None:
             for side in (0.0, 1.0, -1.0):
                 corner = (base_pt[0] + apx * half_w * side, base_pt[1] + apy * half_w * side)
-                iv = _keepout_interval(apex_pt, corner, ko_base)
-                if iv is not None:
-                    reach = min(reach, iv[0])
+                for ko in [ko_base] if isinstance(ko_base, tuple) else ko_base:
+                    iv = _keepout_interval(apex_pt, corner, ko)
+                    if iv is not None:
+                        reach = min(reach, iv[0])
         if reach < 0.05:
             return
         w_end = half_w * reach
@@ -1945,10 +1986,11 @@ def render_chemvector(
                 aromatic_ring_bond_idxs.add(pair_to_bi[(ring[k], ring[(k + 1) % n])])
 
     keepout: Dict[int, object] = {
-        i: _label_keepout(*to_canvas(i), box, font_size, lw) for i, box in label_box_by_atom.items()
+        i: _atom_label_keepouts(*to_canvas(i), mol.atoms[i].element, box, font_size, lw)
+        for i, box in label_box_by_atom.items()
     }
     for i, box in charge_box_by_atom.items():
-        keepout[i] = [keepout[i], _label_keepout(*to_canvas(i), box, font_size, lw)]
+        keepout[i].append(_label_keepout(*to_canvas(i), box, font_size, lw))
 
     paint_group = dwg.g(id="chem_paint")  # added first — paint sits behind bonds and atoms
     bonds_group = dwg.g(id="chem_bonds")
@@ -2167,21 +2209,22 @@ def render_chemvector(
             label_boxes_out[i] = (x + min(bx0, cb[0]), x + max(bx1, cb[1]),
                                   y + min(by0, cb[2]), y + max(by1, cb[3]))
 
-        # Bonds already stop short of the letters (see _label_keepout), so
+        # Bonds already stop short of the letters (see _atom_label_keepouts), so
         # nothing needs erasing here: a label gets a box behind it only to
         # show an individual ("leftover") selection — a ring-selected atom is
         # shown by the ring polygon alone (see the note above sel_rings).
+        # Both are a circle on the atom, around its element letter(s) — the
+        # hidden-H part of the label stays outside it.
+        mark_r = _element_mark_radius(elem, font_size)
         if i in sel_leftover:
-            mask_group.add(dwg.rect(insert=(x + bx0, y + by0), size=(bx1 - bx0, by1 - by0),
-                                    rx=0.23 * font_size, ry=0.23 * font_size,
-                                    fill=_blend_hex(background, SELECTION_COLOR, 0.6), stroke="none"))
+            mask_group.add(dwg.circle(center=(x, y), r=mark_r,
+                                      fill=_blend_hex(background, SELECTION_COLOR, 0.6), stroke="none"))
 
         # The paint wash goes on top of that, then the letter on top of the paint.
         paint_col = paint_leftover.get(i)
         if paint_col and i not in paint_ring_atoms:
-            mask_group.add(dwg.rect(insert=(x + bx0, y + by0), size=(bx1 - bx0, by1 - by0),
-                                    rx=0.23 * font_size, ry=0.23 * font_size, fill=paint_col,
-                                    opacity=PAINT_OPACITY, stroke="none"))
+            mask_group.add(dwg.circle(center=(x, y), r=mark_r, fill=paint_col,
+                                      opacity=PAINT_OPACITY, stroke="none"))
 
         for el in _label_svg_text(
             dwg, elem, hidden_h_count.get(i, 0), label_h_side.get(i, "right"),
@@ -2258,7 +2301,7 @@ def render_chemvector(
 
     if not export_mode:
         dwg.add(dwg.text(
-            mol.name, insert=(16, 26), font_size=15, font_family="monospace",
+            mol.name, insert=(16, canvas_h - 14), font_size=15, font_family="monospace",   # bottom left
             fill="#88ccff" if background.lower() in ("#0a0a12", "#000000") else "#7799bb",
             opacity=0.75,
         ))
@@ -2430,6 +2473,25 @@ class _TextEditor(QFrame):
                 x = max(2, min(x, parent.width() - self.width() - 2))
                 y = max(2, min(y, parent.height() - self.height() - 2))
             self.move(x, y)
+
+
+def paint_svg_unscaled(widget: QSvgWidget, background: str) -> None:
+    """
+    Draw the SVG loaded in *widget* at its own size, centered — not
+    stretched to the widget as QSvgWidget does. A canvas draws its molecule
+    around its center at a fixed scale, so between a resize and the redraw
+    at the new size the molecule then stays where and as large as it will
+    be, never squashed or stretched; uncovered edges get *background*.
+    """
+    p = QPainter(widget)
+    p.fillRect(widget.rect(), QColor(background))
+    renderer = widget.renderer()
+    size = renderer.defaultSize()
+    if size.isValid():
+        x = (widget.width() - size.width()) / 2
+        y = (widget.height() - size.height()) / 2
+        renderer.render(p, QRectF(x, y, size.width(), size.height()))
+    p.end()
 
 
 class ChemCanvas(QSvgWidget):
@@ -3899,7 +3961,7 @@ class ChemCanvas(QSvgWidget):
             self._add_bond(idx, h_idx)
 
     def paintEvent(self, event):
-        super().paintEvent(event)
+        paint_svg_unscaled(self, self.background)
         draw_green = self.align_mode and self._green_atoms and self.molecule
         draw_bond = (self.build_mode and self._bonding_from is not None
                      and self._mouse_pos is not None and self.molecule
