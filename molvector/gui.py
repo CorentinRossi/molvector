@@ -1108,6 +1108,7 @@ class SettingsDialog(QDialog):
                  atom_border_mode="scaled", atom_border_scale=1.04, atom_border_width=2.0,
                  bond_color="#444444", lighting_intensity=1.0,
                  light_position="top-left", roughness=1.0,
+                 atom_lighting_intensity=None, atom_roughness=None,
                  show_axes=False, show_principal_axes=False,
                  axes_position="bottom-left", principal_axes_position="bottom-left",
                  restore_molecule=False, start_view="3D", fast_render=False, show_debug_menu=False, live_callback=None,
@@ -1138,6 +1139,8 @@ class SettingsDialog(QDialog):
         self._build_atoms_bonds_tab(atom_scale, bond_width, bond_style,
                                      atom_border_mode, atom_border_scale, atom_border_width,
                                      bond_color, lighting_intensity, light_position, roughness,
+                                     atom_lighting_intensity=atom_lighting_intensity,
+                                     atom_roughness=atom_roughness,
                                      fast_render=fast_render)
         self._build_chem2d_tab(chem_label_colors, chem_layout)
 
@@ -1405,6 +1408,7 @@ class SettingsDialog(QDialog):
     def _build_atoms_bonds_tab(self, atom_scale, bond_width, bond_style,
                                 atom_border_mode, atom_border_scale, atom_border_width,
                                 bond_color, lighting_intensity, light_position, roughness,
+                                atom_lighting_intensity=None, atom_roughness=None,
                                 fast_render=False):
         page = QWidget()
         form = QFormLayout(page)
@@ -1456,27 +1460,32 @@ class SettingsDialog(QDialog):
         style_row.addStretch()
         form.addRow("Bond Style:", style_row)
 
-        self._roughness_slider = QSlider(Qt.Orientation.Horizontal)
-        self._roughness_slider.setRange(0, 200)
-        self._roughness_slider.setValue(int(roughness * 100))
-        self._roughness_slider.setFixedWidth(160)
-        self._roughness_lbl = QLabel(f"{roughness:.2f}")
-        self._roughness_slider.valueChanged.connect(self._on_change)
-        roughness_row = QHBoxLayout()
-        roughness_row.addWidget(self._roughness_slider)
-        roughness_row.addWidget(self._roughness_lbl)
-        form.addRow("Roughness:", roughness_row)
+        if atom_lighting_intensity is None:
+            atom_lighting_intensity = lighting_intensity
+        if atom_roughness is None:
+            atom_roughness = roughness
 
-        self._lighting_slider = QSlider(Qt.Orientation.Horizontal)
-        self._lighting_slider.setRange(0, 200)
-        self._lighting_slider.setValue(int(lighting_intensity * 100))
-        self._lighting_slider.setFixedWidth(160)
-        self._lighting_lbl = QLabel(f"{lighting_intensity:.2f}")
-        self._lighting_slider.valueChanged.connect(self._on_change)
-        lighting_row = QHBoxLayout()
-        lighting_row.addWidget(self._lighting_slider)
-        lighting_row.addWidget(self._lighting_lbl)
-        form.addRow("Lighting:", lighting_row)
+        def _shading_slider(label, value):
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 200)
+            slider.setValue(int(round(value * 100)))
+            slider.setFixedWidth(160)
+            lbl = QLabel(f"{value:.2f}")
+            slider.valueChanged.connect(self._on_change)
+            row = QHBoxLayout()
+            row.addWidget(slider)
+            row.addWidget(lbl)
+            form.addRow(label, row)
+            return slider, lbl
+
+        self._atom_lighting_slider, self._atom_lighting_lbl = _shading_slider(
+            "Atom Lighting:", atom_lighting_intensity)
+        self._atom_roughness_slider, self._atom_roughness_lbl = _shading_slider(
+            "Atom Roughness:", atom_roughness)
+        self._lighting_slider, self._lighting_lbl = _shading_slider(
+            "Bond Lighting:", lighting_intensity)
+        self._roughness_slider, self._roughness_lbl = _shading_slider(
+            "Bond Roughness:", roughness)
 
         self._light_position = light_position
         self._light_pos_btn = QPushButton(POSITION_LABELS.get(light_position, light_position))
@@ -1509,6 +1518,8 @@ class SettingsDialog(QDialog):
         self._bondw_slider.installEventFilter(self)
         self._roughness_slider.installEventFilter(self)
         self._lighting_slider.installEventFilter(self)
+        self._atom_roughness_slider.installEventFilter(self)
+        self._atom_lighting_slider.installEventFilter(self)
         self._border_slider.installEventFilter(self)
 
     def _set_border_slider_for_mode(self, mode, scale, width):
@@ -1544,6 +1555,8 @@ class SettingsDialog(QDialog):
             self._bondw_lbl.setText(f"{self.bond_width:.0f}")
             self._lighting_lbl.setText(f"{self.lighting_intensity:.2f}")
             self._roughness_lbl.setText(f"{self.roughness:.2f}")
+            self._atom_lighting_lbl.setText(f"{self.atom_lighting_intensity:.2f}")
+            self._atom_roughness_lbl.setText(f"{self.atom_roughness:.2f}")
             self._update_border_visibility()
         if self._live_callback:
             self._live_callback(
@@ -1555,6 +1568,7 @@ class SettingsDialog(QDialog):
                 self.roughness,
                 self.show_axes, self.show_principal_axes,
                 self.axes_position, self.principal_axes_position,
+                self.atom_lighting_intensity, self.atom_roughness,
             )
         if self._chem_callback and hasattr(self, '_chem_layout_combo'):
             self._chem_callback(self.chem_label_colors, self.chem_layout)
@@ -1575,6 +1589,12 @@ class SettingsDialog(QDialog):
                 self._roughness_slider.setValue(int(acfg.get("roughness", 1.0) * 100))
             elif obj is self._lighting_slider:
                 self._lighting_slider.setValue(int(acfg.get("lighting_intensity", 1.0) * 100))
+            elif obj is self._atom_roughness_slider:
+                self._atom_roughness_slider.setValue(int(
+                    acfg.get("atom_roughness", acfg.get("roughness", 1.0)) * 100))
+            elif obj is self._atom_lighting_slider:
+                self._atom_lighting_slider.setValue(int(
+                    acfg.get("atom_lighting_intensity", acfg.get("lighting_intensity", 1.0)) * 100))
             elif obj is self._border_slider:
                 mode = self._border_mode.currentText().lower()
                 if mode == "constant":
@@ -1675,6 +1695,14 @@ class SettingsDialog(QDialog):
         return self._roughness_slider.value() / 100.0
 
     @property
+    def atom_lighting_intensity(self) -> float:
+        return self._atom_lighting_slider.value() / 100.0
+
+    @property
+    def atom_roughness(self) -> float:
+        return self._atom_roughness_slider.value() / 100.0
+
+    @property
     def fast_render(self) -> bool:
         return self._fast_render_cb.isChecked()
 
@@ -1737,6 +1765,8 @@ class SettingsDialog(QDialog):
             "lighting_intensity": self.lighting_intensity,
             "light_position": self.light_position,
             "roughness": self.roughness,
+            "atom_lighting_intensity": self.atom_lighting_intensity,
+            "atom_roughness": self.atom_roughness,
             "color_overrides": self._color_overrides,
         }
 
@@ -1774,6 +1804,8 @@ class SettingsDialog(QDialog):
             self._update_unicolor_btn()
             self._roughness_slider.setValue(100)
             self._lighting_slider.setValue(100)
+            self._atom_roughness_slider.setValue(100)
+            self._atom_lighting_slider.setValue(100)
             self._light_position = "top-left"
             self._light_pos_btn.setText("Top left")
             self._border_mode.setCurrentText("Scaled")
@@ -1822,6 +1854,9 @@ class SettingsDialog(QDialog):
                     "lighting_intensity": data.get("lighting_intensity", 1.0),
                     "light_position": data.get("light_position", "top-left"),
                     "roughness": data.get("roughness", 1.0),
+                    "atom_lighting_intensity": data.get("atom_lighting_intensity",
+                                                        data.get("lighting_intensity", 1.0)),
+                    "atom_roughness": data.get("atom_roughness", data.get("roughness", 1.0)),
                     "color_overrides": data.get("color_overrides", {}),
                 },
             }
@@ -4154,6 +4189,7 @@ class CatalogDialog(QDialog):
             atom_border_mode=c.atom_border_mode, atom_border_scale=c.atom_border_scale,
             atom_border_width=c.atom_border_width, lighting_intensity=c.lighting_intensity,
             light_position=c.light_position, roughness=c.roughness,
+            atom_lighting_intensity=c.atom_lighting_intensity, atom_roughness=c.atom_roughness,
             m_normal_override=m_normal, output_path=None, export_mode=True,
         )
         return svg.encode("utf-8") if isinstance(svg, str) else svg
@@ -4397,7 +4433,9 @@ class MoleculeCanvas(QSvgWidget):
         self.color_overrides: dict = {}
         self.lighting_intensity: float = 1.0
         self.light_position: str = "Top left"
-        self.roughness: float = 1.0
+        self.roughness: float = 1.0                    # bonds
+        self.atom_lighting_intensity: float = 1.0
+        self.atom_roughness: float = 1.0
         self.show_axes: bool = False
         self.show_principal_axes: bool = False
         self.axes_position: str = "bottom-left"
@@ -4580,6 +4618,8 @@ class MoleculeCanvas(QSvgWidget):
             lighting_intensity=self.lighting_intensity,
             light_position=self.light_position,
             roughness=self.roughness,
+            atom_lighting_intensity=self.atom_lighting_intensity,
+            atom_roughness=self.atom_roughness,
             show_axes=self.show_axes,
             show_principal_axes=self.show_principal_axes,
             axes_position=self.axes_position,
@@ -6057,7 +6097,8 @@ class MainWindow(QMainWindow):
     # Display settings every pane's canvases share (see _sync_pane_style)
     _STYLE_3D = ("atom_scale", "bond_width_px", "background", "bond_style", "bond_color",
                  "atom_border_mode", "atom_border_scale", "atom_border_width", "color_overrides",
-                 "lighting_intensity", "light_position", "roughness", "show_axes",
+                 "lighting_intensity", "light_position", "roughness",
+                 "atom_lighting_intensity", "atom_roughness", "show_axes",
                  "show_principal_axes", "axes_position", "principal_axes_position", "_fast_render",
                  "atom_number_source", "auto_adjust_h", "build_element", "_paint_color")
     _STYLE_2D = ("background", "bond_color", "font_family", "bond_width_px", "font_size_px",
@@ -9202,6 +9243,10 @@ class MainWindow(QMainWindow):
             self._canvas.lighting_intensity = a.get("lighting_intensity", self._canvas.lighting_intensity)
             self._canvas.light_position = a.get("light_position", self._canvas.light_position)
             self._canvas.roughness = a.get("roughness", self._canvas.roughness)
+            self._canvas.atom_lighting_intensity = a.get(
+                "atom_lighting_intensity", a.get("lighting_intensity", self._canvas.atom_lighting_intensity))
+            self._canvas.atom_roughness = a.get(
+                "atom_roughness", a.get("roughness", self._canvas.atom_roughness))
             self._color_overrides = a.get("color_overrides", {})
             self._canvas.color_overrides = self._color_overrides
         if o:
@@ -9340,10 +9385,12 @@ class MainWindow(QMainWindow):
                 self._canvas.axes_position, self._canvas.principal_axes_position,
                 restore, self._canvas._fast_render, show_debug, quick_svg_widget,
                 start_view_pref)
+        orig_atom_shading = (self._canvas.atom_lighting_intensity, self._canvas.atom_roughness)
 
         def _live_update(theme, bg, ball, bw, style, colors, border_mode, border_scale,
                          border_width, bcol, lighting, pos, rough,
-                         show_xyz, show_abc, xyz_pos, abc_pos):
+                         show_xyz, show_abc, xyz_pos, abc_pos,
+                         atom_lighting=None, atom_rough=None):
             if theme != self._current_theme:
                 self._apply_theme(theme)
             self._canvas.background = bg
@@ -9357,6 +9404,10 @@ class MainWindow(QMainWindow):
             self._canvas.lighting_intensity = lighting
             self._canvas.light_position = pos
             self._canvas.roughness = rough
+            if atom_lighting is not None:
+                self._canvas.atom_lighting_intensity = atom_lighting
+            if atom_rough is not None:
+                self._canvas.atom_roughness = atom_rough
             self._color_overrides = colors
             self._canvas.color_overrides = colors
             self._canvas.show_axes = show_xyz
@@ -9387,6 +9438,7 @@ class MainWindow(QMainWindow):
             atom_border_mode=orig[6], atom_border_scale=orig[7], atom_border_width=orig[8],
             bond_color=orig[9], lighting_intensity=orig[10],
             light_position=orig[11], roughness=orig[12],
+            atom_lighting_intensity=orig_atom_shading[0], atom_roughness=orig_atom_shading[1],
             show_axes=orig[13], show_principal_axes=orig[14],
             axes_position=orig[15], principal_axes_position=orig[16],
             restore_molecule=orig[17],
@@ -9417,6 +9469,8 @@ class MainWindow(QMainWindow):
             self._canvas.lighting_intensity = dlg.lighting_intensity
             self._canvas.light_position = dlg.light_position
             self._canvas.roughness = dlg.roughness
+            self._canvas.atom_lighting_intensity = dlg.atom_lighting_intensity
+            self._canvas.atom_roughness = dlg.atom_roughness
             self._canvas.show_axes = dlg.show_axes
             self._canvas.show_principal_axes = dlg.show_principal_axes
             self._canvas.axes_position = dlg.axes_position
@@ -9454,6 +9508,8 @@ class MainWindow(QMainWindow):
              self._canvas.principal_axes_position,
              _, self._canvas._fast_render, self._show_debug_menu,
              self._quick_svg_widget_enabled, self._start_view_pref) = orig
+            (self._canvas.atom_lighting_intensity,
+             self._canvas.atom_roughness) = orig_atom_shading
             self._chem_canvas.label_color_mode = orig_chem_labels
             self._chem_canvas.set_layout_mode(orig_chem_layout)
             self._chem_canvas.request_render()

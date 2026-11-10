@@ -2365,6 +2365,8 @@ def render_molecule(
     lighting_intensity: float = 1.0,
     light_position: str = "top-left",
     roughness: float = 1.0,
+    atom_lighting_intensity: Optional[float] = None,
+    atom_roughness: Optional[float] = None,
     show_axes: bool = False,
     show_principal_axes: bool = False,
     axes_position: str = "bottom-left",
@@ -2381,6 +2383,13 @@ def render_molecule(
 
     rot = rot_matrix_override if rot_matrix_override is not None \
           else rotation_matrix(rot_x, rot_y, rot_z)
+
+    # lighting_intensity / roughness shade the bonds; the atom_* pair shades
+    # the atoms (falling back to the bond values when not given).
+    if atom_lighting_intensity is None:
+        atom_lighting_intensity = lighting_intensity
+    if atom_roughness is None:
+        atom_roughness = roughness
 
     if light_position not in LIGHT_POSITIONS:
         light_position = "top-left"
@@ -2446,7 +2455,13 @@ def render_molecule(
         if gid in _grad_added:
             return gid
         _grad_added.add(gid)
-        cached = (cached_grad_stops or {}).get(elem)
+        base = base_colors.get(elem, DEFAULT_BASE)
+        dark = dark_colors.get(elem, DEFAULT_DARK)
+        li = atom_lighting_intensity
+        # Keyed by everything the stops depend on, so a cache shared across
+        # renders never serves stops from older lighting / colour settings.
+        cache_key = (elem, base, dark, li, atom_roughness)
+        cached = (cached_grad_stops or {}).get(cache_key)
         if cached is not None:
             g = dwg.radialGradient(id=gid, center=(grad_cx, grad_cy), r="0.68")
             g["fx"]=grad_cx; g["fy"]=grad_cy
@@ -2455,18 +2470,15 @@ def render_molecule(
                 g.add_stop_color(f"{pct*100:.1f}%", color, 1.0)
             defs.add(g)
             return gid
-        base = base_colors.get(elem, DEFAULT_BASE)
-        dark = dark_colors.get(elem, DEFAULT_DARK)
-        li = lighting_intensity
         g = dwg.radialGradient(id=gid, center=(grad_cx, grad_cy), r="0.68")
         g["fx"]=grad_cx; g["fy"]=grad_cy
         g["gradientUnits"] = "objectBoundingBox"
-        stops = compute_gradient_stops(base, dark, li, roughness)
+        stops = compute_gradient_stops(base, dark, li, atom_roughness)
         for pct, color in stops:
             g.add_stop_color(f"{pct*100:.1f}%", color, 1.0)
         defs.add(g)
         if cached_grad_stops is not None:
-            cached_grad_stops[elem] = stops
+            cached_grad_stops[cache_key] = stops
         return gid
 
     if not fast_render:
