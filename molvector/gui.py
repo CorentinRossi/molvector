@@ -712,6 +712,25 @@ def _stylesheet(t: dict) -> str:
         background:{t['DARK_BG']}; border:1px solid {t['BORDER']};
         border-radius:4px; padding:3px 6px; color:{t['FG']};
     }}
+    QLineEdit, QTextEdit, QPlainTextEdit, QTextBrowser {{
+        background:{t['DARK_BG']}; color:{t['FG']};
+        border:1px solid {t['BORDER']}; border-radius:4px;
+        selection-background-color:{t['ACCENT']}; selection-color:#fff;
+    }}
+    QLineEdit {{ padding:3px 6px; }}
+    QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
+    QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus {{ border-color:{t['ACCENT']}; }}
+    QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled,
+    QDoubleSpinBox:disabled, QSpinBox:disabled, QComboBox:disabled {{
+        color:{t['FG_DIM']}; background:{t['PANEL_BG']};
+    }}
+    QComboBox QLineEdit {{ background:transparent; border:none; padding:0; }}
+    QDoubleSpinBox, QSpinBox {{ selection-background-color:{t['ACCENT']}; selection-color:#fff; }}
+    QListView, QListWidget, QTreeView, QTreeWidget, QTableView {{
+        background:{t['DARK_BG']}; color:{t['FG']};
+        alternate-background-color:{t['CARD_BG']};
+        selection-background-color:{t['ACCENT']}; selection-color:#fff;
+    }}
     QComboBox::drop-down {{
         border:none; width:20px;
     }}
@@ -3563,13 +3582,6 @@ class G16InputDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Generate G16 Input")
         self.setMinimumSize(680, 540)
-        self.setStyleSheet("""
-            QComboBox:disabled, QSpinBox:disabled {
-                background: #e8e8e8;
-                color: #aaa;
-                border: 1px solid #ccc;
-            }
-        """)
         self.mol = mol
         self._generating = False
         self._last_generated = ""
@@ -3620,7 +3632,6 @@ class G16InputDialog(QDialog):
 
         btn_style = """
             QSpinBox::up-button, QSpinBox::down-button { width: 24px; }
-            QSpinBox:disabled { background: #e8e8e8; color: #aaa; border: 1px solid #ccc; }
         """
 
         chg_layout = QHBoxLayout()
@@ -5018,39 +5029,70 @@ class _DragWidget(QPushButton):
     def __init__(self, get_svg_path_cb, parent=None):
         super().__init__("", parent)
         # "SVG [export icon] (drag)", as labels the mouse goes through to the button
-        icon = load_colored_icon(
-            os.path.join(os.path.dirname(__file__), "assets", "icons", "icon_export.svg"), "#333333")
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(2)
         row.addStretch()
-        title = QLabel("SVG")
-        title.setStyleSheet("font-size: 14px; color: #222; background: transparent;")
-        glyph = QLabel()
-        glyph.setPixmap(icon.pixmap(QSize(23, 18)))   # the icon carries its own gap from "SVG"
-        glyph.setStyleSheet("background: transparent;")
-        hint = QLabel("(drag)")
-        hint.setStyleSheet("font-size: 12px; color: #888; background: transparent; padding-left: 4px;")
-        for lbl in (title, glyph, hint):
+        self._title = QLabel("SVG")
+        self._glyph = QLabel()
+        self._hint = QLabel("(drag)")
+        for lbl in (self._title, self._glyph, self._hint):
             lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             row.addWidget(lbl)
         row.addStretch()
         self._get_svg_path = get_svg_path_cb
         self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
         self.setToolTip("Drag this into an SVG editor")
-        self.setStyleSheet("""
-            QPushButton {
-                border: 2px dashed #888;
+        self._styled_theme = None
+        self._apply_theme_style()
+
+    def _theme_name(self) -> str:
+        """The theme of the window this button lives in (light until it is placed)."""
+        w = self
+        while w is not None:
+            name = getattr(w, "_current_theme", None)
+            if name in THEMES:
+                return name
+            w = w.parentWidget()
+        return "light"
+
+    def _apply_theme_style(self):
+        name = self._theme_name()
+        if (name, _UI_FONT_SCALE) == self._styled_theme:
+            return
+        self._styled_theme = (name, _UI_FONT_SCALE)
+        t = THEMES[name]
+        dark = name == "dark"
+        icon = load_colored_icon(
+            os.path.join(os.path.dirname(__file__), "assets", "icons", "icon_export.svg"), t["FG"])
+        self._glyph.setPixmap(icon.pixmap(QSize(23, 18)))   # the icon carries its own gap from "SVG"
+        self._title.setStyleSheet(f"font-size: {_fs(14)}px; color: {t['FG']}; background: transparent;")
+        self._glyph.setStyleSheet("background: transparent;")
+        self._hint.setStyleSheet(
+            f"font-size: {_fs(12)}px; color: {t['FG_DIM']}; background: transparent; padding-left: 4px;")
+        self.setStyleSheet(f"""
+            QPushButton {{
+                border: 2px dashed {'#556' if dark else '#888'};
                 border-radius: 8px;
-                font-size: 14px;
-                background: #f0f0f0;
+                font-size: {_fs(14)}px;
+                background: {t['CARD_BG'] if dark else '#f0f0f0'};
                 padding: 8px;
-            }
-            QPushButton:hover {
-                border-color: #4a9eff;
-                background: #e0edff;
-            }
+            }}
+            QPushButton:hover {{
+                border-color: {t['ACCENT']};
+                background: {'#1a2a44' if dark else '#e0edff'};
+            }}
         """)
+
+    def changeEvent(self, event):
+        # The main window's theme switch restyles its children: follow it
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.ParentChange):
+            self._apply_theme_style()
+        super().changeEvent(event)
+
+    def showEvent(self, event):
+        self._apply_theme_style()
+        super().showEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
