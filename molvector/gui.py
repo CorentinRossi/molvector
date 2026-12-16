@@ -4487,7 +4487,8 @@ class CatalogDialog(QDialog):
     # shows how many molecules it would give and is disabled at 0.
     PREVIEW_W, PREVIEW_H = 360, 300
 
-    def __init__(self, parent=None, view3d=None, layout: str = "match3d", view2d=None):
+    def __init__(self, parent=None, view3d=None, layout: str = "match3d", view2d=None,
+                 mine_only: bool = False):
         super().__init__(parent)
         from molvector import catalog
         self._catalog = catalog
@@ -4654,8 +4655,19 @@ class CatalogDialog(QDialog):
             QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel)
         self._buttons.accepted.connect(self.accept)
         self._buttons.rejected.connect(self.reject)
+        # My molecules only: rename / delete the selected one.
+        self._rename_btn = self._buttons.addButton("Rename…", QDialogButtonBox.ButtonRole.ActionRole)
+        self._rename_btn.clicked.connect(self._rename_user)
+        self._delete_btn = self._buttons.addButton("Delete", QDialogButtonBox.ButtonRole.ActionRole)
+        self._delete_btn.clicked.connect(self._delete_user)
+        for b in (self._rename_btn, self._delete_btn):
+            b.setAutoDefault(False)
+            b.setVisible(False)
         layout.addWidget(self._buttons)
 
+        mine = self._facet_buttons.get("collection", {}).get("mine")
+        if mine_only and mine is not None:
+            mine[0].setChecked(True)
         self._refresh()
         self._search.setFocus()
 
@@ -4794,9 +4806,42 @@ class CatalogDialog(QDialog):
         rec = self._catalog.get(current.data(0, Qt.ItemDataRole.UserRole)) if current else None
         self._show_record(rec)
 
+    def _rename_user(self):
+        rec = self.selected_record
+        if not self._catalog.is_user(rec):
+            return
+        name, ok = QInputDialog.getText(self, "Rename", "New name:", text=rec["name"])
+        name = name.strip()
+        if not ok or not name or name == rec["name"]:
+            return
+        other = self._catalog.find_user_by_name(name)
+        if other is not None and other["id"] != rec["id"]:
+            QMessageBox.warning(self, "Rename", f"“{other['name']}” is already in My molecules.")
+            return
+        self._catalog.rename_user_molecule(rec["id"], name)
+        self.selected_record = self._catalog.get(rec["id"])
+        self._refresh()
+
+    def _delete_user(self):
+        rec = self.selected_record
+        if not self._catalog.is_user(rec):
+            return
+        if QMessageBox.question(
+                self, "Delete from My molecules",
+                f"Delete “{rec['name']}” from My molecules?\nThis cannot be undone.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self._catalog.delete_user_molecule(rec["id"])
+        self.selected_record = None
+        self._refresh()
+
     def _show_record(self, rec):
         self.selected_record = rec
         self._buttons.button(QDialogButtonBox.StandardButton.Open).setEnabled(rec is not None)
+        mine = self._catalog.is_user(rec)
+        self._rename_btn.setVisible(mine)
+        self._delete_btn.setVisible(mine)
         if rec is None:
             self._preview.load(b"")
             self._info.setText("")
@@ -4811,8 +4856,9 @@ class CatalogDialog(QDialog):
         lines = [f"<b>{escape(rec['name'])}</b> — {rec['formula']}"]
         if rec.get("synonyms"):
             lines.append("<i>" + escape(", ".join(rec["synonyms"])) + "</i>")
+        mult = rec.get("multiplicity")
         lines.append(f"{len(rec['atoms'])} atoms ({n_heavy} heavy), {rec['rings']} rings, "
-                     f"charge {rec['charge']}, multiplicity {rec['multiplicity']}")
+                     f"charge {rec['charge']}, multiplicity {mult if mult is not None else '—'}")
         order = {facet: k for k, (facet, _, _) in enumerate(self._catalog.facets())}
         tags = sorted((t for t in rec["tags"] if not t.startswith("atom:")),   # the formula shows those
                       key=lambda t: order.get(t.partition(":")[0], len(order)))
@@ -4823,8 +4869,16 @@ class CatalogDialog(QDialog):
             if t in known and label not in labels:   # only tags a filter row offers, once each
                 labels.append(label)
         lines.append(" · ".join(labels))
-        src = rec["geometry_source"]
-        if src.startswith("pubchem-3d:"):
+        src = rec.get("geometry_source", "")
+        if self._catalog.is_user(rec):
+            saved = rec.get("saved", "")
+            try:
+                d = datetime.datetime.fromisoformat(saved)
+                saved = f"{d.day} {d.strftime('%b %Y, %H:%M')}"
+            except (TypeError, ValueError):
+                pass
+            src = f"saved by you{', ' + saved if saved else ''}"
+        elif src.startswith("pubchem-3d:"):
             src = f"PubChem 3D conformer (CID {src.split(':', 1)[1]})"
         else:
             src = {"rdkit-etkdg-mmff94": "RDKit ETKDG + MMFF94",
@@ -4833,8 +4887,10 @@ class CatalogDialog(QDialog):
                    "rdkit-spectral-uff": "Spectral embedding + UFF",
                    "fixed": "Fixed experimental geometry"}.get(src, src)
         lines.append(f"Geometry: {src}")
-        smiles = rec["smiles"] if len(rec["smiles"]) <= 48 else rec["smiles"][:47] + "…"
-        lines.append(f"<span style='font-size:{_fs(10)}px'>{smiles}</span>")
+        smiles = rec.get("smiles", "")
+        if smiles:
+            smiles = smiles if len(smiles) <= 48 else smiles[:47] + "…"
+            lines.append(f"<span style='font-size:{_fs(10)}px'>{escape(smiles)}</span>")
         # Detection in space: one line per reported detection, linked to its paper.
         for det in rec.get("detections", []):
             status = "" if det["status"] == "confirmed" else f" ({det['status']})"
@@ -6794,6 +6850,7 @@ class MainWindow(QMainWindow):
         "open": _mod("Ctrl+O"),
         "open_catalog": _mod("Ctrl+Shift+O"),
         "save_as": _mod("Ctrl+S"),
+        "save_in_library": "",
         "export_svg": _mod("Ctrl+Shift+S"),
         "export_view": _mod("Ctrl+E"),
         "quick_svg_export": _mod("Ctrl+Shift+X"),
@@ -6952,6 +7009,12 @@ class MainWindow(QMainWindow):
         act_save_as.triggered.connect(self._save_as)
         file_menu.addAction(act_save_as)
         self._shortcut_actions["save_as"] = act_save_as
+
+        act_save_lib = QAction("Save in &Library…", self)
+        act_save_lib.setToolTip("Save the molecule under a name of your choice in the catalog's My molecules")
+        act_save_lib.triggered.connect(self._save_in_library)
+        file_menu.addAction(act_save_lib)
+        self._shortcut_actions["save_in_library"] = act_save_lib
 
         file_menu.addSeparator()
 
@@ -9130,6 +9193,68 @@ class MainWindow(QMainWindow):
         except Exception as e:
             log_path = _log_error(f"Export failed for {path}", e)
             self.show_notification("Export failed.", "error", 0, log_file=log_path)
+
+    def _save_in_library(self):
+        """File → Save in Library: name the molecule, confirm, and add it to My molecules."""
+        mol = self._canvas.molecule
+        if not mol or not mol.atoms:
+            QMessageBox.information(self, "No molecule", "Load or build a molecule first.")
+            return
+        from molvector import catalog
+        formula = chemical_formula(mol)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Save in Library")
+        dlg.setMinimumWidth(420)
+        lay = QVBoxLayout(dlg)
+        form = QFormLayout()
+        name_edit = QLineEdit(mol.name or formula)
+        name_edit.selectAll()
+        form.addRow("Name:", name_edit)
+        lay.addLayout(form)
+        summary = QLabel(
+            f"{_pretty_formula(formula)} · {len(mol.atoms)} atoms · charge {mol.charge or 0}<br>"
+            "Saved with its current geometry in <b>★ My molecules</b> "
+            "(File → Open from Catalog).")
+        summary.setObjectName("dim")
+        summary.setWordWrap(True)
+        lay.addWidget(summary)
+        warn = QLabel()
+        warn.setStyleSheet("color:#d08a00;")
+        warn.setWordWrap(True)
+        lay.addWidget(warn)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        lay.addWidget(box)
+
+        def check(text):
+            name = text.strip()
+            existing = catalog.find_user_by_name(name) if name else None
+            warn.setText(f"“{existing['name']}” is already in My molecules: saving replaces it."
+                         if existing else "")
+            warn.setVisible(existing is not None)
+            box.button(QDialogButtonBox.StandardButton.Save).setText("Replace" if existing else "Save")
+            box.button(QDialogButtonBox.StandardButton.Save).setEnabled(bool(name))
+
+        name_edit.textChanged.connect(check)
+        check(name_edit.text())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = name_edit.text().strip()
+        existing = catalog.find_user_by_name(name)
+        question = (f"Replace “{existing['name']}” ({existing.get('formula', '')}) in My molecules "
+                    f"with this {formula}?" if existing
+                    else f"Save this {formula} in My molecules as “{name}”?")
+        if QMessageBox.question(self, "Save in Library", question,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            catalog.save_user_molecule(mol, name)
+            self.show_notification(f"Saved “{name}” in My molecules", "success")
+        except Exception as e:
+            log_path = _log_error(f"Save in Library failed for {name}", e)
+            self.show_notification("Could not save in the library.", "error", 0, log_file=log_path)
 
     def _save_as(self):
         mol = self._canvas.molecule

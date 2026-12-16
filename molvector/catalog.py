@@ -19,6 +19,14 @@ needs RDKit and network access to PubChem); nothing here needs RDKit.
   sources()                       — data sources and their update dates
   to_molecule(record)             — a render.Molecule ready to display,
                                     turned to a standard orientation
+  save_user_molecule(mol, name)   — add (or replace, by name) a molecule in
+                                    "My molecules", kept in the user folder
+  rename_user_molecule / delete_user_molecule / user_records / find_user_by_name
+
+"My molecules" records live in paths.config_path(USER_FILE), not in the
+bundled file; records() lists them after the catalog's, tagged
+"collection:mine", with ids starting "user:". They keep the geometry and
+orientation they were saved with.
 
 Records carry "<facet>:<value>" tags: the ones written by the build, plus a
 "class:" tag and "atom:<element>" tags derived here when the file is loaded.
@@ -26,15 +34,18 @@ Within a facet the selected values combine with OR (any of them) or, in that
 facet's "and" mode, AND (all of them); different facets must all match.
 """
 
+import datetime
 import gzip
 import json
 import math
 import os
+import uuid
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-from molvector.render import ATOMIC_MASSES, Atom, Bond, Molecule
+from molvector import paths
+from molvector.render import ATOMIC_MASSES, Atom, Bond, Molecule, chemical_formula, spin_multiplicity
 
 CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "catalog", "catalog.json.gz")
@@ -92,6 +103,7 @@ FACETS = [
         ("disputed", "Disputed", "Reported detection that has since been disputed"),
     ]),
     ("collection", "Collections", [
+        ("mine", "★ My molecules", "Molecules you saved with File → Save in Library"),
         ("epa16", "EPA 16", "The 16 US EPA priority PAHs"),
         ("astro", "Astro PAHs", "PAHs studied in astrochemistry"),
         ("acene", "Acenes", "Linearly fused benzene rings"),
@@ -107,13 +119,19 @@ ATOM_FACET_SIZE = 12             # how many of the most common elements get a bu
 SORTS = [("relevance", "Relevance"), ("name", "Name"),
          ("mass", "Mass ↑"), ("mass-desc", "Mass ↓")]
 
+USER_FILE = "my_molecules.json"
+USER_PREFIX = "user:"
+
 _records: Optional[List[dict]] = None
+_builtin: Optional[List[dict]] = None
 _sources: Dict[str, dict] = {}
 _facets: Optional[list] = None
 
 
 def _molecule_class(r: dict) -> str:
     """One "class" per record, from the build's tags (first rule that fits)."""
+    if r.get("class"):            # My molecules: set when saved
+        return r["class"]
     tags = set(r.get("tags", ()))
     elements = {a[0] for a in r["atoms"]}
     n_c = sum(1 for a in r["atoms"] if a[0] == "C")
@@ -136,18 +154,187 @@ def _molecule_class(r: dict) -> str:
 def records() -> List[dict]:
     """Return every catalog record, reading the bundled file on first use
     (and adding the derived "class:" and "atom:" tags)."""
-    global _records, _sources
-    if _records is None:
+    global _records, _sources, _builtin
+    if _builtin is None:
         with gzip.open(CATALOG_PATH, "rt", encoding="utf-8") as f:
             payload = json.load(f)
         loaded = payload["molecules"]
         _sources = payload.get("sources", {})
         for r in loaded:
-            derived = [f"class:{_molecule_class(r)}"] + [f"atom:{el}" for el in sorted({a[0] for a in r["atoms"]})]
-            r["tags"] = list(r.get("tags", ())) + derived
-            r["mass"] = round(sum(ATOMIC_MASSES.get(a[0], 0.0) for a in r["atoms"]), 3)
-        _records = loaded
+            _add_derived(r)
+        _builtin = loaded
+    if _records is None:
+        _records = _builtin + user_records()
     return _records
+
+
+def _add_derived(r: dict) -> None:
+    derived = [f"class:{_molecule_class(r)}"] + [f"atom:{el}" for el in sorted({a[0] for a in r["atoms"]})]
+    r["tags"] = [t for t in r.get("tags", ()) if not t.startswith(("class:", "atom:"))] + derived
+    r["mass"] = round(sum(ATOMIC_MASSES.get(a[0], 0.0) for a in r["atoms"]), 3)
+
+
+def _invalidate() -> None:
+    """Forget the merged list (and the Atoms row) after My molecules changed."""
+    global _records, _facets
+    _records = None
+    _facets = None
+
+
+# ── My molecules ─────────────────────────────────────────────────────────────
+
+def user_path() -> str:
+    return paths.config_path(USER_FILE)
+
+
+def _read_user() -> List[dict]:
+    data = paths.read_json(user_path(), {})
+    mols = data.get("molecules", []) if isinstance(data, dict) else []
+    return [m for m in mols if isinstance(m, dict) and m.get("atoms") and m.get("id")]
+
+
+def _write_user(mols: List[dict]) -> None:
+    stored = [{k: v for k, v in m.items() if k not in ("mass",)} for m in mols]
+    for m in stored:
+        m["tags"] = [t for t in m.get("tags", ()) if not t.startswith(("class:", "atom:"))]
+    paths.write_json(user_path(), {"version": 1, "molecules": stored}, indent=1)
+    _invalidate()
+
+
+def user_records() -> List[dict]:
+    """The "My molecules" records, in the order they were saved."""
+    mols = _read_user()
+    for r in mols:
+        r.setdefault("synonyms", [])
+        r.setdefault("smiles", "")
+        r.setdefault("inchikey", "")
+        r.setdefault("geometry_source", "user")
+        r["tags"] = list(dict.fromkeys(list(r.get("tags", ())) + ["collection:mine"]))
+        _add_derived(r)
+    return mols
+
+
+def is_user(record: Optional[dict]) -> bool:
+    return bool(record) and str(record.get("id", "")).startswith(USER_PREFIX)
+
+
+def find_user_by_name(name: str) -> Optional[dict]:
+    key = name.strip().lower()
+    return next((r for r in _read_user() if r["name"].strip().lower() == key), None)
+
+
+def _ring_count(n_atoms: int, bonds: List[Tuple[int, int]]) -> int:
+    """Independent rings of the bond graph (edges - vertices + components)."""
+    parent = list(range(n_atoms))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    cycles = 0
+    for i, j in bonds:
+        a, b = find(i), find(j)
+        if a == b:
+            cycles += 1
+        else:
+            parent[a] = b
+    return cycles
+
+
+def _shape_tag(xyz: np.ndarray, elements: List[str]) -> str:
+    """"linear" (every atom on one line), "planar" (heavy atoms within
+    0.1 Å of a plane) or "nonplanar", as the catalog build tags them."""
+    if len(xyz) < 3:
+        return "linear"
+    centered = xyz - xyz.mean(axis=0)
+    axis = np.linalg.svd(centered)[2][0]
+    off_axis = centered - np.outer(centered @ axis, axis)
+    if np.max(np.linalg.norm(off_axis, axis=1)) <= 0.05:
+        return "linear"
+    heavy = [i for i, el in enumerate(elements) if el != "H"]
+    pts = xyz[heavy] if len(heavy) >= 3 else xyz
+    pts = pts - pts.mean(axis=0)
+    normal = np.linalg.svd(pts)[2][-1]
+    return "planar" if np.max(np.abs(pts @ normal)) <= 0.1 else "nonplanar"
+
+
+def user_record_from_molecule(mol: Molecule, name: str) -> dict:
+    """A My molecules record for *mol* (geometry as shown), named *name*."""
+    elements = [a.element for a in mol.atoms]
+    xyz = np.array([[a.x, a.y, a.z] for a in mol.atoms], dtype=float)
+    bonds = [(b.i, b.j, int(round(b.order))) for b in mol.bonds]
+    rings = _ring_count(len(elements), [(i, j) for i, j, _ in bonds])
+    charge = int(mol.charge or 0)
+    try:
+        mult = int(mol.multiplicity) if mol.multiplicity is not None else int(spin_multiplicity(mol))
+    except Exception:
+        mult = None
+    tags = ["collection:mine", f"shape:{_shape_tag(xyz, elements)}",
+            "charge:" + ("neutral" if charge == 0 else "cation" if charge > 0 else "anion")]
+    if mult is not None and mult > 1:
+        tags.append("charge:open-shell")
+    heavy = set(elements) - {"H"}
+    if heavy and heavy <= {"C"}:
+        tags.append("elements:hydrocarbon")
+    elif "C" not in elements:
+        tags.append("elements:inorganic")
+    else:
+        tags.append("elements:heteroatom")
+    if rings == 0:
+        tags.append("topology:acyclic")
+    # Without the build's ring analysis, several rings mean a PAH for a
+    # hydrocarbon and "other organic" otherwise (None: the usual rules).
+    cls = None
+    if rings >= 2 and "C" in elements:
+        cls = "pah" if heavy <= {"C"} else "organic"
+    return {
+        "id": USER_PREFIX + uuid.uuid4().hex[:12],
+        "name": name.strip(),
+        "formula": chemical_formula(mol),
+        "atoms": [[el, round(float(x), 6), round(float(y), 6), round(float(z), 6)]
+                  for el, (x, y, z) in zip(elements, xyz)],
+        "bonds": [[i, j, o] for i, j, o in bonds],
+        "charge": charge,
+        "multiplicity": mult,
+        "rings": rings,
+        "smiles": "",
+        "inchikey": "",
+        "synonyms": [],
+        "tags": tags,
+        "class": cls,
+        "geometry_source": "user",
+        "saved": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def save_user_molecule(mol: Molecule, name: str) -> dict:
+    """Save *mol* as *name* in My molecules, replacing a molecule of the same
+    name (case-insensitive; it keeps its id). Returns the stored record."""
+    rec = user_record_from_molecule(mol, name)
+    mols = _read_user()
+    for k, m in enumerate(mols):
+        if m["name"].strip().lower() == rec["name"].lower():
+            rec["id"] = m["id"]
+            mols[k] = rec
+            break
+    else:
+        mols.append(rec)
+    _write_user(mols)
+    return rec
+
+
+def rename_user_molecule(record_id: str, name: str) -> None:
+    mols = _read_user()
+    for m in mols:
+        if m["id"] == record_id:
+            m["name"] = name.strip()
+    _write_user(mols)
+
+
+def delete_user_molecule(record_id: str) -> None:
+    _write_user([m for m in _read_user() if m["id"] != record_id])
 
 
 def sources() -> Dict[str, dict]:
@@ -334,9 +521,9 @@ def to_molecule(record: dict) -> Molecule:
     the standard orientation of _standard_orientation."""
     elements = [el for el, _x, _y, _z in record["atoms"]]
     bonds = [Bond(int(i), int(j), int(order)) for i, j, order in record["bonds"]]
-    xyz = _standard_orientation(
-        elements, np.array([[x, y, z] for _el, x, y, z in record["atoms"]], dtype=float),
-        [(b.i, b.j) for b in bonds])
+    xyz = np.array([[x, y, z] for _el, x, y, z in record["atoms"]], dtype=float)
+    if not is_user(record):   # My molecules come back as they were saved
+        xyz = _standard_orientation(elements, xyz, [(b.i, b.j) for b in bonds])
     atoms = [Atom(el, float(x), float(y), float(z)) for el, (x, y, z) in zip(elements, xyz)]
     mult = record.get("multiplicity")
     return Molecule(name=record["name"], atoms=atoms, bonds=bonds,
