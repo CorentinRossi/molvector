@@ -52,6 +52,7 @@ from PyQt6.QtWidgets import (QApplication, QColorDialog, QFrame, QHBoxLayout, QL
                              QToolButton, QVBoxLayout)
 
 from molvector.render import (
+    FRAGMENT_MIME,
     Atom,
     Bond,
     CPK_BASE,
@@ -2547,6 +2548,7 @@ class ChemCanvas(QSvgWidget):
     """2D 'whiteboard' molecule view — pan/zoom, plus a build mode for sketching directly in 2D."""
 
     fileDropped = pyqtSignal(str)
+    fragmentDropped = pyqtSignal(bytes, QPoint)   # atoms dragged from a view (FRAGMENT_MIME data, drop point)
     layoutRegenerated = pyqtSignal()
     moleculeChanged = pyqtSignal()      # emitted after atoms/bonds change
     zoomChanged = pyqtSignal(float)     # zoom multiplier changed here (linked with the 3D view's)
@@ -3373,21 +3375,32 @@ class ChemCanvas(QSvgWidget):
 
     # ── drag and drop ────────────────────────────────────────────────────────
 
+    def _accepts_drop(self, event) -> bool:
+        md = event.mimeData()
+        # Atoms dragged out of this very view are not dropped back on it
+        return md.hasUrls() or (md.hasFormat(FRAGMENT_MIME) and event.source() is not self)
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if self._accepts_drop(event):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
+        if self._accepts_drop(event):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
         else:
             event.ignore()
 
     def dropEvent(self, event):
+        md = event.mimeData()
+        if md.hasFormat(FRAGMENT_MIME) and event.source() is not self:
+            self.fragmentDropped.emit(bytes(md.data(FRAGMENT_MIME)), event.position().toPoint())
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            return
         urls = event.mimeData().urls()
         if urls and urls[0].isLocalFile():
             self.fileDropped.emit(urls[0].toLocalFile())

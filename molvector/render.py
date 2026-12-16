@@ -282,6 +282,10 @@ class Atom:
     # they stay with the atom when others are added or deleted.  See
     # atom_numberings / atom_number_labels.
     numbers: Dict[str, int] = field(default_factory=dict)
+    # Name of the group the atom belongs to (None: no group).  A group's
+    # atoms are kept next to each other in the atom list (see
+    # contiguous_group_order); a pasted or Shift+dropped molecule is one.
+    group: Optional[str] = None
 
     @property
     def pos(self) -> np.ndarray:
@@ -1830,11 +1834,210 @@ def rotation_matrix(rx: float, ry: float, rz: float) -> np.ndarray:
     Ry = np.array([[cy,0,sy],[0,1,0],[-sy,0,cy]])
     Rz = np.array([[cz,-sz,0],[sz,cz,0],[0,0,1]])
     return Rz @ Ry @ Rx
-def center_positions(atoms: List[Atom]) -> np.ndarray:
+def center_positions(atoms: List[Atom], origin: Optional[np.ndarray] = None) -> np.ndarray:
+    """Atom positions relative to *origin* (default: their centroid), the
+    point the 3D view is centred on."""
     if not atoms:
         return np.zeros((0, 3))
     pos = np.array([a.pos for a in atoms])
-    return pos - pos.mean(axis=0)
+    return pos - (pos.mean(axis=0) if origin is None else origin)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GROUPS AND FRAGMENTS  (combining molecules: copy/paste, Shift+drop, groups)
+# ─────────────────────────────────────────────────────────────────────────────
+
+FRAGMENT_MIME = "application/x-molvector-fragment"
+
+
+def molecule_groups(mol: "Molecule") -> List[str]:
+    """The molecule's group names, in atom-list order."""
+    return list(dict.fromkeys(a.group for a in mol.atoms if a.group is not None))
+
+
+def group_atoms(mol: "Molecule", name: str) -> List[int]:
+    return [i for i, a in enumerate(mol.atoms) if a.group == name]
+
+
+def unique_group_name(mol: "Molecule", base: str) -> str:
+    """*base*, or "base 2", "base 3", ... if a group already has that name."""
+    taken = set(molecule_groups(mol))
+    base = base or "Group"
+    if base not in taken:
+        return base
+    k = 2
+    while f"{base} {k}" in taken:
+        k += 1
+    return f"{base} {k}"
+
+
+def contiguous_group_order(mol: "Molecule") -> List[int]:
+    """An atom order (old indices, new order) in which every group's atoms
+    follow each other: each group sits where its first atom is, its atoms in
+    their present order; atoms without a group keep their places."""
+    blocks: List[List[int]] = []
+    where: Dict[str, int] = {}
+    for i, a in enumerate(mol.atoms):
+        if a.group is None:
+            blocks.append([i])
+        elif a.group in where:
+            blocks[where[a.group]].append(i)
+        else:
+            where[a.group] = len(blocks)
+            blocks.append([i])
+    return [i for b in blocks for i in b]
+
+
+def permute_atoms(mol: "Molecule", order: List[int]) -> Dict[int, int]:
+    """Reorder the atom list: new atom k is old atom order[k].  Bonds, ring
+    bonds, vibrational displacements and Mulliken charges follow their
+    atoms.  Returns {old index: new index}."""
+    n = len(mol.atoms)
+    assert sorted(order) == list(range(n)), "order must be a permutation"
+    new_of = {old: new for new, old in enumerate(order)}
+    mol.atoms = [mol.atoms[o] for o in order]
+    for b in mol.bonds:
+        b.i, b.j = new_of[b.i], new_of[b.j]
+    mol.ring_bonds = [{**rb, "atom": new_of[rb["atom"]], "ring": [new_of[k] for k in rb["ring"]]}
+                      for rb in mol.ring_bonds]
+    for m in mol.vibrational_modes:
+        if m.displacements is not None and len(m.displacements) == n:
+            m.displacements = np.asarray(m.displacements)[order]
+    if mol.mulliken_charges is not None and len(mol.mulliken_charges) == n:
+        mol.mulliken_charges = [mol.mulliken_charges[o] for o in order]
+    return new_of
+
+
+def regroup(mol: "Molecule") -> Dict[int, int]:
+    """Make every group contiguous in the atom list (permute_atoms)."""
+    return permute_atoms(mol, contiguous_group_order(mol))
+
+
+def delete_atoms(mol: "Molecule", indices) -> Dict[int, int]:
+    """Remove atoms *indices* and their bonds.  Returns {old: new} for the
+    atoms kept."""
+    gone = set(indices)
+    keep = [i for i in range(len(mol.atoms)) if i not in gone]
+    new_of = {old: new for new, old in enumerate(keep)}
+    n = len(mol.atoms)
+    mol.atoms = [mol.atoms[i] for i in keep]
+    mol.bonds = [b for b in mol.bonds if b.i in new_of and b.j in new_of]
+    for b in mol.bonds:
+        b.i, b.j = new_of[b.i], new_of[b.j]
+    mol.ring_bonds = [{**rb, "atom": new_of[rb["atom"]], "ring": [new_of[k] for k in rb["ring"]]}
+                      for rb in mol.ring_bonds
+                      if rb["atom"] in new_of and all(k in new_of for k in rb["ring"])]
+    for m in mol.vibrational_modes:
+        if m.displacements is not None and len(m.displacements) == n:
+            m.displacements = np.asarray(m.displacements)[keep]
+    if mol.mulliken_charges is not None and len(mol.mulliken_charges) == n:
+        mol.mulliken_charges = [mol.mulliken_charges[i] for i in keep]
+    return new_of
+
+
+def connected_atoms(mol: "Molecule", start: int) -> List[int]:
+    """The atoms bonded, directly or through others, to atom *start*."""
+    nbrs: Dict[int, List[int]] = {}
+    for b in mol.bonds:
+        nbrs.setdefault(b.i, []).append(b.j)
+        nbrs.setdefault(b.j, []).append(b.i)
+    seen = {start}
+    stack = [start]
+    while stack:
+        for j in nbrs.get(stack.pop(), []):
+            if j not in seen:
+                seen.add(j)
+                stack.append(j)
+    return sorted(seen)
+
+
+_FRAGMENT_ATOM_FIELDS = ("color", "label_color", "label_bold", "show_h", "charge", "group")
+
+
+def fragment_to_dict(mol: "Molecule", indices) -> dict:
+    """Atoms *indices* of *mol*, with the bonds between them, as plain data
+    (the clipboard format of Edit > Copy)."""
+    idx = sorted(indices)
+    pos = {old: k for k, old in enumerate(idx)}
+    atoms = []
+    for i in idx:
+        a = mol.atoms[i]
+        d = {"element": a.element, "x": a.x, "y": a.y, "z": a.z}
+        for f in _FRAGMENT_ATOM_FIELDS:
+            v = getattr(a, f)
+            if v not in (None, False, 0):
+                d[f] = v
+        atoms.append(d)
+    bonds = [{"i": pos[b.i], "j": pos[b.j], "order": b.order,
+              **({"stereo": b.stereo} if b.stereo else {})}
+             for b in mol.bonds if b.i in pos and b.j in pos]
+    return {"format": "molvector-fragment", "version": 1, "name": mol.name,
+            "atoms": atoms, "bonds": bonds}
+
+
+def fragment_from_dict(data: dict) -> "Molecule":
+    """Inverse of fragment_to_dict; raises ValueError on malformed data."""
+    if not isinstance(data, dict) or data.get("format") != "molvector-fragment":
+        raise ValueError("not a Molvector fragment")
+    atoms = []
+    for d in data.get("atoms", []):
+        a = Atom(str(d["element"]), float(d["x"]), float(d["y"]), float(d["z"]))
+        for f in _FRAGMENT_ATOM_FIELDS:
+            if f in d:
+                setattr(a, f, d[f])
+        atoms.append(a)
+    bonds = []
+    for d in data.get("bonds", []):
+        b = Bond(int(d["i"]), int(d["j"]), int(d.get("order", 1)), d.get("stereo"))
+        if not (0 <= b.i < len(atoms) and 0 <= b.j < len(atoms)):
+            raise ValueError("fragment bond refers to a missing atom")
+        bonds.append(b)
+    return Molecule(str(data.get("name", "")), atoms=atoms, bonds=bonds)
+
+
+def merge_fragment(mol: "Molecule", frag: "Molecule", group: Optional[str] = None) -> List[int]:
+    """Append *frag*'s atoms and bonds to *mol* (positions as they are) and
+    return the new atoms' indices.  With *group*, they all join that group;
+    groups the fragment brings are renamed if *mol* already has them."""
+    base = len(mol.atoms)
+    n_old = base
+    renames: Dict[str, str] = {}
+    for a in frag.atoms:
+        a = Atom(a.element, a.x, a.y, a.z, color=a.color, label_color=a.label_color,
+                 label_bold=a.label_bold, show_h=a.show_h, charge=a.charge, group=a.group)
+        if group is not None:
+            a.group = group
+        elif a.group is not None:
+            if a.group not in renames:
+                renames[a.group] = unique_group_name(mol, a.group)
+            a.group = renames[a.group]
+        mol.atoms.append(a)
+    for b in frag.bonds:
+        mol.bonds.append(Bond(b.i + base, b.j + base, b.order, b.stereo))
+    n_new = len(mol.atoms)
+    # Keep per-atom calculation data the right length (the new atoms have none)
+    for m in mol.vibrational_modes:
+        if m.displacements is not None and len(m.displacements) == n_old:
+            m.displacements = np.vstack([np.asarray(m.displacements), np.zeros((n_new - n_old, 3))])
+    if mol.mulliken_charges is not None and len(mol.mulliken_charges) == n_old:
+        mol.mulliken_charges = list(mol.mulliken_charges) + [0.0] * (n_new - n_old)
+    return list(range(base, n_new))
+
+
+def rigid_transform(mol: "Molecule", indices, rot: Optional[np.ndarray] = None,
+                    pivot: Optional[np.ndarray] = None,
+                    shift: Optional[np.ndarray] = None) -> None:
+    """Move atoms *indices* as one rigid body: rotate them by *rot* about
+    *pivot*, then translate them by *shift*.  Distances and angles inside
+    the set never change."""
+    for i in indices:
+        a = mol.atoms[i]
+        p = a.pos
+        if rot is not None:
+            p = pivot + rot @ (p - pivot)
+        if shift is not None:
+            p = p + shift
+        a.x, a.y, a.z = float(p[0]), float(p[1]), float(p[2])
+
 
 # Conjugate-gradient steps between two progress reports of optimize_geometry
 _OPT_PROGRESS_CHUNK = 10
@@ -2310,15 +2513,17 @@ def project_molecule(
     canvas_w: int,
     canvas_h: int,
     scale: float,
-    atom_scale: float
+    atom_scale: float,
+    origin: Optional[np.ndarray] = None,
 ) -> Tuple[List[Tuple[float, float, float, float]], List[Tuple[float, float, float, float, float, int]]]:
     """
     Project 3D molecule to 2D canvas coordinates.
     Returns:
       atom_projs: list of (px, py, pz, r_px)
       bond_projs: list of (ax, ay, bx, by, z_avg, bond_idx)
+    *origin*: the point at the view's centre (default: the atoms' centroid).
     """
-    centered = center_positions(mol.atoms)
+    centered = center_positions(mol.atoms, origin)
     cx = canvas_w/2 + pan_x
     cy = canvas_h/2 + pan_y
     CAMERA_Z = 60.0
@@ -2385,6 +2590,7 @@ def render_molecule(
     mulliken_legend: Optional[Tuple[float, float, float, str, str, str]] = None,
     mulliken_legend_in_export: bool = False,
     atom_numbers: Optional[Dict[int, str]] = None,
+    view_origin: Optional[np.ndarray] = None,
 ) -> str:
 
     rot = rot_matrix_override if rot_matrix_override is not None \
@@ -2417,7 +2623,7 @@ def render_molecule(
             base_colors[key] = atom.color
             dark_colors[key] = auto_dark(atom.color)
 
-    centered = center_positions(mol.atoms)
+    centered = center_positions(mol.atoms, view_origin)
     cx = canvas_w/2 + pan_x
     cy = canvas_h/2 + pan_y
 
@@ -2496,7 +2702,7 @@ def render_molecule(
     if m_normal_override is not None:
         M_normal = m_normal_override
     elif len(centered) >= 3:
-        U, S, Vt = np.linalg.svd(centered)
+        U, S, Vt = np.linalg.svd(centered - centered.mean(axis=0))
         M_normal = Vt[-1]
     else:
         M_normal = np.array([0.0, 0.0, 1.0])

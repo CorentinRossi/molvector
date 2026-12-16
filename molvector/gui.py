@@ -15,9 +15,18 @@ Build mode (B):
   Click bond   Change bond order
 
 Selection mode (S):
-  Click        Select atom
-  Drag         Rectangle-select
-  Drag atom    Move selected atoms
+  Click              Select atom
+  Double-click       Select the atom's group (no group: its whole molecule)
+  Drag               Rectangle-select
+  Drag atom          Move selected atoms (rigidly; the rest stays put)
+  Alt/Ctrl+drag      Rotate selected atoms about their centroid
+  Alt/Ctrl+Shift+drag  ... in the screen plane
+
+Combining molecules:
+  Edit > Copy / Paste Atoms   Paste adds the atoms beside the molecule as a new group
+  Shift+drop a file           Add its molecule as a new group (the one shown becomes a group too)
+  Drag a selection off a view  Drop a copy on the other view / another Molvector window, as a group
+  Edit > Group / Ungroup      Groups stay contiguous in the atom list (sidebar Groups panel)
 
 Align mode (A):
   Click bond       Align molecule vertically
@@ -95,6 +104,8 @@ from molvector.render import (
     spin_multiplicity, gaussian_atom_label,
     MULLIKEN_NEGATIVE_COLOR, MULLIKEN_ZERO_COLOR, MULLIKEN_POSITIVE_COLOR,
     SEQUENTIAL_NUMBERING, atom_numberings, atom_number_labels,
+    FRAGMENT_MIME, molecule_groups, group_atoms, unique_group_name, regroup, delete_atoms,
+    connected_atoms, fragment_to_dict, fragment_from_dict, merge_fragment, rigid_transform,
 )
 from molvector.chemvector import (ChemCanvas, paint_svg_unscaled, HAS_RDKIT, check_aromaticity, alt_click, ALT_CLICK_HINT,
                                   best_fit_plane_normal, face_plane_rotation)
@@ -134,6 +145,32 @@ def _set_action_shortcuts(action: QAction, primary: dict, alt: dict, aid: str):
     p = primary.get(aid, cur[0] if cur else "")
     a = alt.get(aid, cur[1] if len(cur) > 1 else "")
     action.setShortcuts([QKeySequence(seq) for seq in (p, a) if seq])
+
+
+_cg_flags_state = None
+
+
+def shift_key_down() -> bool:
+    """Is Shift held right now?  During a drag from another app (a file
+    dragged from the Finder) Molvector is not the active app, and on macOS
+    Qt's own modifier state can miss the key then, so the system's keyboard
+    state is asked too."""
+    global _cg_flags_state
+    if QApplication.queryKeyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+        return True
+    if sys.platform == "darwin":
+        try:
+            if _cg_flags_state is None:
+                import ctypes, ctypes.util
+                cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+                cg.CGEventSourceFlagsState.restype = ctypes.c_uint64
+                cg.CGEventSourceFlagsState.argtypes = [ctypes.c_int32]
+                _cg_flags_state = cg.CGEventSourceFlagsState
+            # kCGEventSourceStateHIDSystemState: the keys physically down
+            return bool(_cg_flags_state(1) & 0x00020000)   # kCGEventFlagMaskShift
+        except (OSError, AttributeError):
+            _cg_flags_state = False
+    return False
 
 
 def _log_error(summary: str, exc: BaseException) -> str:
@@ -3945,6 +3982,104 @@ class G16InputDialog(QDialog):
 # CPK LEGEND PANEL  (sidebar)
 # ─────────────────────────────────────────────────────────────────────────────
 
+class GroupsPanel(QGroupBox):
+    """
+    The molecule's groups (Atom.group), in atom-list order, then the atoms
+    in none; shown only when the molecule has groups.  Click a group to
+    select its atoms (Shift: add them to the selection), right-click it to
+    rename or ungroup it; a group is highlighted while all its atoms are
+    selected.
+    """
+    groupSelected = pyqtSignal(str, bool)      # (name, "" for no group; add to selection)
+    groupRenameRequested = pyqtSignal(str)
+    groupUngroupRequested = pyqtSignal(str)
+
+    MAX_VISIBLE_ROWS = 10
+
+    def __init__(self, parent=None):
+        super().__init__("Groups", parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 14, 10, 10)
+        outer.setSpacing(0)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._scroll)
+        rows_widget = QWidget()
+        self._layout = QVBoxLayout(rows_widget)
+        self._layout.setSpacing(4)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._scroll.setWidget(rows_widget)
+        self._rows: list = []
+        self._group_buttons: Dict[str, QPushButton] = {}   # name ("" = no group) -> row
+        self._group_members: Dict[str, frozenset] = {}
+        self.hide()
+
+    def update_for(self, mol: Optional[Molecule]):
+        for w in self._rows:
+            w.setParent(None)
+        self._rows.clear()
+        self._group_buttons.clear()
+        self._group_members.clear()
+        groups = molecule_groups(mol) if mol is not None else []
+        if groups:
+            loose = [i for i, a in enumerate(mol.atoms) if a.group is None]
+            for name in groups + ([""] if loose else []):
+                self._add_group_row(name, group_atoms(mol, name) if name else loose)
+            n = len(self._rows)
+            row_h = self._rows[0].sizeHint().height()
+            visible = min(n, self.MAX_VISIBLE_ROWS)
+            h = visible * row_h + (visible - 1) * self._layout.spacing()
+            self._scroll.setMinimumHeight(h)
+            self._scroll.setMaximumHeight(h)
+            self.setFixedHeight(self.sizeHint().height())
+        self.setVisible(bool(groups))
+
+    def _add_group_row(self, name: str, members: List[int]):
+        text = name if name else "(no group)"
+        btn = QPushButton(f"{text}  ({len(members)})")
+        btn.setCheckable(True)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            "QPushButton { text-align: left; border: none; padding: 1px 4px; border-radius: 4px;"
+            " background: transparent; }"
+            "QPushButton:hover { background: rgba(127, 127, 127, 0.18); }"
+            "QPushButton:checked { background: palette(highlight); color: palette(highlighted-text); }")
+        first, last = members[0] + 1, members[-1] + 1
+        span = f"atoms {first}\u2013{last}" if last - first + 1 == len(members) else f"{len(members)} atoms"
+        btn.setToolTip(f"{text}: {span}. Click to select (Shift: add to the selection)"
+                       + (", right-click to rename or ungroup." if name else "."))
+        # The checked look follows the view's selection (set_selection), not clicks
+        btn.clicked.connect(lambda _c, n=name, b=btn: (
+            b.setChecked(not b.isChecked()),
+            self.groupSelected.emit(n, bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier))))
+        if name:
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(lambda pos, n=name, b=btn: self._group_menu(n, b, pos))
+        self._layout.addWidget(btn)
+        self._rows.append(btn)
+        self._group_buttons[name] = btn
+        self._group_members[name] = frozenset(members)
+
+    def _group_menu(self, name: str, btn: QPushButton, pos):
+        menu = QMenu(self)
+        menu.addAction("Select", lambda: self.groupSelected.emit(name, False))
+        menu.addAction("Rename…", lambda: self.groupRenameRequested.emit(name))
+        menu.addAction("Ungroup", lambda: self.groupUngroupRequested.emit(name))
+        menu.exec(btn.mapToGlobal(pos))
+
+    def set_selection(self, selected):
+        """Highlight the groups whose atoms are all selected."""
+        sel = set(selected)
+        for name, btn in self._group_buttons.items():
+            members = self._group_members[name]
+            btn.setChecked(bool(members) and members <= sel)
+
+
+
 class LegendPanel(QGroupBox):
     elementColorChanged = pyqtSignal(str, str)  # (element_symbol, hex_color)
     atomColorChanged = pyqtSignal(int, str)     # (atom_index, hex_color)
@@ -5154,10 +5289,13 @@ class MoleculeCanvas(QSvgWidget):
     fileDropped = pyqtSignal(str)
     moleculeChanged = pyqtSignal() # Emitted when atoms/bonds change
     requestHistorySave = pyqtSignal() # Emitted BEFORE a change
+    selectionChanged = pyqtSignal()   # selected_atoms changed (noticed at the next render)
+    fragmentDropped = pyqtSignal(bytes, QPoint)   # atoms dragged from a view (FRAGMENT_MIME data, drop point)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.molecule: Molecule | None = None
+        self._last_emitted_selection: frozenset = frozenset()
         self._rot  = np.eye(3)
         self._zoom = 1.0
         self._pan  = np.array([0.0, 0.0])
@@ -5220,6 +5358,14 @@ class MoleculeCanvas(QSvgWidget):
         self._align_axis: np.ndarray | None = None  # bond axis for align rotate-around-bond drag
         self._bond_rot_idx: int | None = None  # bond under a Shift+drag rotation (red ring overlay)
         self._bond_rot_dir = 1.0  # sign of the last rotation step, sets the ring's arrowhead
+        # Selection mode: Alt/Ctrl+drag rotates the selection about its centroid
+        # (Shift too: in the screen plane); the pivot is fixed for the drag.
+        self._sel_press_rotate = False
+        self._sel_pivot: np.ndarray | None = None
+        # The point the view is centred on, in molecule coordinates; None: the
+        # atoms' centroid.  Fixed once atoms are moved, pasted or deleted, so
+        # editing part of the molecule never shifts the rest of it on screen.
+        self.view_origin: np.ndarray | None = None
 
         # Render parameters — all public, set by MainWindow
         self.base_scale     = 110.0
@@ -5269,21 +5415,32 @@ class MoleculeCanvas(QSvgWidget):
 
     # ── drag and drop ─────────────────────────────────────────────────────────
 
+    def _accepts_drop(self, event) -> bool:
+        md = event.mimeData()
+        # Atoms dragged out of this very view are not dropped back on it
+        return md.hasUrls() or (md.hasFormat(FRAGMENT_MIME) and event.source() is not self)
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if self._accepts_drop(event):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
+        if self._accepts_drop(event):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
         else:
             event.ignore()
 
     def dropEvent(self, event):
+        md = event.mimeData()
+        if md.hasFormat(FRAGMENT_MIME) and event.source() is not self:
+            self.fragmentDropped.emit(bytes(md.data(FRAGMENT_MIME)), event.position().toPoint())
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            return
         urls = event.mimeData().urls()
         if urls and urls[0].isLocalFile():
             path = urls[0].toLocalFile()
@@ -5305,6 +5462,7 @@ class MoleculeCanvas(QSvgWidget):
         self.selected_atoms.clear()
         self._cached_grad_stops.clear()
         self.dipole_arrow_3d = None
+        self.view_origin = None
         # Auto-scale: fit the molecule to 80% of the smaller canvas dimension
         positions = np.array([[a.x, a.y, a.z] for a in mol.atoms])
         if len(positions) > 0:
@@ -5329,7 +5487,36 @@ class MoleculeCanvas(QSvgWidget):
         self._rot  = self._default_view.copy()
         self._zoom = 1.0
         self._pan  = np.array([0.0, 0.0])
+        self.view_origin = None   # re-centre on the molecule
         self.request_render()
+
+    def lock_view_origin(self):
+        """Fix the view's centre where it is now (see view_origin)."""
+        if self.view_origin is None and self.molecule is not None and self.molecule.atoms:
+            self.view_origin = np.array([a.pos for a in self.molecule.atoms]).mean(axis=0)
+
+    def _view_center(self) -> np.ndarray:
+        if self.view_origin is not None:
+            return self.view_origin
+        if self.molecule is not None and self.molecule.atoms:
+            return np.array([a.pos for a in self.molecule.atoms]).mean(axis=0)
+        return np.zeros(3)
+
+    def _project_point(self, pt: np.ndarray) -> tuple:
+        """Screen (x, y, z_factor) of point *pt* in molecule coordinates."""
+        rp = self._rot @ (pt - self._view_center())
+        zf = 60.0 / (60.0 - rp[2]) if (60.0 - rp[2]) != 0 else 1.0
+        s = self.base_scale * self._zoom
+        return (self.width() / 2 + self._pan[0] + rp[0] * s * zf,
+                self.height() / 2 + self._pan[1] - rp[1] * s * zf, zf)
+
+    def _selection_centroid(self) -> np.ndarray | None:
+        if not self.molecule or not self.selected_atoms:
+            return None
+        idx = [i for i in self.selected_atoms if i < len(self.molecule.atoms)]
+        if not idx:
+            return None
+        return np.array([self.molecule.atoms[i].pos for i in idx]).mean(axis=0)
 
     def reset_xyz_axes(self):
         self._axes_ref = self._rot.copy()
@@ -5441,10 +5628,15 @@ class MoleculeCanvas(QSvgWidget):
             mulliken_legend_in_export=self.mulliken_legend_in_export,
             atom_numbers=(atom_number_labels(self.molecule, self.atom_number_source)
                           if self.atom_number_source is not None else None),
+            view_origin=self.view_origin,
         )
         return result.encode("utf-8") if isinstance(result, str) else result
 
     def _do_render(self):
+        sel = frozenset(self.selected_atoms)
+        if sel != self._last_emitted_selection:
+            self._last_emitted_selection = sel
+            self.selectionChanged.emit()
         data = self._render_to_bytes()
         if data:
             self.load(QByteArray(data))
@@ -5463,11 +5655,23 @@ class MoleculeCanvas(QSvgWidget):
         draw_dipole = self.show_dipole_arrow and self.dipole_arrow_3d is not None and self.molecule
         draw_bond_rot = (self._bond_rot_idx is not None and self._align_axis is not None and self.molecule
                          and self._bond_rot_idx < len(self.molecule.bonds))
-        if not draw_sel and not draw_bond and not draw_measure and not draw_measure_drag and not draw_angles and not draw_green and not draw_dipole and not draw_bond_rot:
+        draw_pivot = self._drag_mode in ("sel_rotate", "sel_spin") and self._sel_pivot is not None and self.molecule
+        if not draw_sel and not draw_bond and not draw_measure and not draw_measure_drag and not draw_angles and not draw_green and not draw_dipole and not draw_bond_rot and not draw_pivot:
             return
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        if draw_pivot:
+            # The centre the selection turns about
+            px, py, _ = self._project_point(self._sel_pivot)
+            p.setPen(QPen(QColor(230, 20, 20), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(px, py), 7, 7)
+            p.drawLine(QPointF(px - 12, py), QPointF(px + 12, py))
+            p.drawLine(QPointF(px, py - 12), QPointF(px, py + 12))
+            if self._drag_mode == "sel_spin":
+                p.drawEllipse(QPointF(px, py), 28, 28)
 
         if draw_bond_rot:
             self._draw_bond_rotation_ring(p)
@@ -5481,7 +5685,8 @@ class MoleculeCanvas(QSvgWidget):
             p.setPen(QColor("#007bff"))
             atoms, _ = project_molecule(
                 self.molecule, self._rot, self._pan[0], self._pan[1],
-                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+                origin=self.view_origin
             )
             ax, ay, az, ar = atoms[self._bonding_from]
             p.drawLine(int(ax), int(ay), self._mouse_pos.x(), self._mouse_pos.y())
@@ -5489,7 +5694,8 @@ class MoleculeCanvas(QSvgWidget):
         if draw_measure:
             atoms, _ = project_molecule(
                 self.molecule, self._rot, self._pan[0], self._pan[1],
-                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+                origin=self.view_origin
             )
             font = p.font()
             font.setPointSize(10)
@@ -5511,7 +5717,8 @@ class MoleculeCanvas(QSvgWidget):
         if draw_measure_drag:
             atoms, _ = project_molecule(
                 self.molecule, self._rot, self._pan[0], self._pan[1],
-                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+                origin=self.view_origin
             )
             ax, ay, az, ar = atoms[self._measure_from]
             p.setPen(QPen(QColor("red"), 2, Qt.PenStyle.SolidLine))
@@ -5524,7 +5731,8 @@ class MoleculeCanvas(QSvgWidget):
         if draw_angles:
             atoms, _ = project_molecule(
                 self.molecule, self._rot, self._pan[0], self._pan[1],
-                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+                origin=self.view_origin
             )
             font = p.font()
             font.setPointSize(10)
@@ -5606,7 +5814,8 @@ class MoleculeCanvas(QSvgWidget):
         if draw_green:
             atoms, _ = project_molecule(
                 self.molecule, self._rot, self._pan[0], self._pan[1],
-                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+                self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+                origin=self.view_origin
             )
             for idx in self._green_atoms:
                 if idx >= len(atoms):
@@ -5618,8 +5827,11 @@ class MoleculeCanvas(QSvgWidget):
 
         if draw_dipole:
             start_3d, end_3d, mu_mag = self.dipole_arrow_3d
-            # Project start and end points to 2D (same logic as render_molecule)
-            centered = center_positions(self.molecule.atoms)
+            # Project start and end points to 2D (same logic as render_molecule);
+            # they are relative to the centroid, the view to its view_origin
+            shift = (np.zeros(3) if self.view_origin is None else
+                     np.array([a.pos for a in self.molecule.atoms]).mean(axis=0) - self.view_origin)
+            start_3d, end_3d = start_3d + shift, end_3d + shift
             cx = self.width() / 2 + self._pan[0]
             cy = self.height() / 2 + self._pan[1]
             CAMERA_Z = 60.0
@@ -5684,7 +5896,8 @@ class MoleculeCanvas(QSvgWidget):
         if not self.molecule: return None
         atoms, _ = project_molecule(
             self.molecule, self._rot, self._pan[0], self._pan[1],
-            self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+            self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+            origin=self.view_origin
         )
         for i, (ax, ay, az, ar) in enumerate(atoms):
             dist = math.hypot(pos.x() - ax, pos.y() - ay)
@@ -5696,7 +5909,8 @@ class MoleculeCanvas(QSvgWidget):
         if not self.molecule: return None
         _, bonds = project_molecule(
             self.molecule, self._rot, self._pan[0], self._pan[1],
-            self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+            self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+            origin=self.view_origin
         )
         threshold = 8.0
         for ax, ay, bx, by, z_avg, idx in bonds:
@@ -5771,6 +5985,7 @@ class MoleculeCanvas(QSvgWidget):
                 self._sel_press_idx = idx
                 self._sel_press_pos = event.position().toPoint()
                 self._sel_press_shift = bool(mod & Qt.KeyboardModifier.ShiftModifier)
+                self._sel_press_rotate = alt_click(mod)
                 return
             self.selected_atoms.clear()
             self._sel_drag_start = event.position().toPoint()
@@ -5850,13 +6065,8 @@ class MoleculeCanvas(QSvgWidget):
             
             self.requestHistorySave.emit()
             loc = self._unproject(event.position().toPoint())
-            # Convert local to absolute (if we have a centroid)
-            if self.molecule.atoms:
-                pos_arr = np.array([[a.x, a.y, a.z] for a in self.molecule.atoms])
-                centroid = pos_arr.mean(axis=0)
-                abs_pos = loc + centroid
-            else:
-                abs_pos = loc
+            # Convert local to absolute (relative to the view's centre)
+            abs_pos = loc + self._view_center() if self.molecule.atoms else loc
             
             new_atom = Atom(self.build_element, abs_pos[0], abs_pos[1], abs_pos[2])
             self.molecule.atoms.append(new_atom)
@@ -6001,8 +6211,12 @@ class MoleculeCanvas(QSvgWidget):
             else:
                 self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
         elif self.selection_mode:
-            if (alt_held and has_atom) or self._drag_mode == "atom":
+            if self._drag_mode in ("sel_rotate", "sel_spin"):
+                self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            elif self._drag_mode in ("atom", "sel_move"):
                 self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+            elif alt_held and has_atom:
+                self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))   # Alt/Ctrl+drag: rotate
             elif has_atom:
                 self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             else:
@@ -6060,11 +6274,34 @@ class MoleculeCanvas(QSvgWidget):
                 else:
                     self.selected_atoms = {idx}
             self.requestHistorySave.emit()
+            # The rest of the molecule must stay put on screen while the
+            # selection moves: stop the view following the centroid
+            self.lock_view_origin()
             self._drag_atom_idx = idx
             self._drag_start = self._sel_press_pos
-            self._drag_mode = "atom"
             self._sel_press_idx = None
-            self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+            if self._sel_press_rotate:
+                # Rigid rotation about the selection's own centroid
+                self._sel_pivot = self._selection_centroid()
+                self._drag_mode = "sel_spin" if self._sel_press_shift else "sel_rotate"
+                self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            else:
+                self._drag_mode = "sel_move"
+                self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+                # Where the atoms were: if the drag leaves the view, they go
+                # back and a copy is dragged to another view (_drag_atoms_out)
+                self._drag_orig = {i: self.molecule.atoms[i].pos for i in self.selected_atoms
+                                   if i < len(self.molecule.atoms)}
+
+        if self._drag_mode in ("sel_move", "sel_rotate", "sel_spin") and self.molecule:
+            cur = event.position().toPoint()
+            if self._drag_mode == "sel_move" and not self.rect().adjusted(-4, -4, 4, 4).contains(cur):
+                self._drag_atoms_out()
+                return
+            self._drag_selection(self._drag_start, cur)
+            self._drag_start = cur
+            self.request_render(delay_ms=0)
+            return
 
         if self._drag_mode == "atom" and self._drag_atom_idx is not None and self.molecule:
             cur = event.position().toPoint()
@@ -6133,6 +6370,91 @@ class MoleculeCanvas(QSvgWidget):
         self.rotationChanged.emit()
         self.request_render(delay_ms=0)
 
+    def _drag_atoms_out(self):
+        """A selection dragged past the view's edge: put the atoms back where
+        they were and drag a copy of them (FRAGMENT_MIME, plus XYZ text) to
+        drop on another view or Molvector window, where it joins as a group."""
+        for i, p in getattr(self, "_drag_orig", {}).items():
+            if i < len(self.molecule.atoms):
+                a = self.molecule.atoms[i]
+                a.x, a.y, a.z = float(p[0]), float(p[1]), float(p[2])
+        self._drag_orig = {}
+        self._drag_atom_idx = None
+        self._drag_start = None
+        self._drag_mode = "none"
+        self.request_render(delay_ms=0)
+        sel = sorted(i for i in self.selected_atoms if i < len(self.molecule.atoms))
+        if not sel:
+            return
+        data = fragment_to_dict(self.molecule, sel)
+        frag = fragment_from_dict(data)
+        formula = chemical_formula(frag)
+        mime = QMimeData()
+        mime.setData(FRAGMENT_MIME, QByteArray(json.dumps(data).encode("utf-8")))
+        frag.name = f"{formula} (from Molvector)"
+        mime.setText(save_xyz(frag))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        # A small tag under the cursor naming what is carried
+        label = f"  {formula} \u00b7 {len(sel)} atom{'s' if len(sel) != 1 else ''}  "
+        fm = self.fontMetrics()
+        dpr = self.devicePixelRatioF()
+        pm = QPixmap(int((fm.horizontalAdvance(label) + 4) * dpr), int((fm.height() + 8) * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor(0, 120, 255, 220))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(0, 0, pm.width() / dpr, pm.height() / dpr), 6, 6)
+        p.setPen(QColor("white"))
+        p.drawText(QRectF(0, 0, pm.width() / dpr, pm.height() / dpr), Qt.AlignmentFlag.AlignCenter, label)
+        p.end()
+        drag.setPixmap(pm)
+        drag.setHotSpot(QPoint(-12, -12))
+        drag.exec(Qt.DropAction.CopyAction)
+        self._update_cursor(self.mapFromGlobal(QCursor.pos()), Qt.KeyboardModifier.NoModifier)
+
+    def _drag_selection(self, prev: QPoint, cur: QPoint):
+        """Move or turn the selected atoms as one rigid body for a mouse step
+        from *prev* to *cur*: "sel_move" follows the cursor in the screen
+        plane, "sel_rotate" turns them like the view (trackball), "sel_spin"
+        about the axis toward the viewer — always about their centroid."""
+        sel = [i for i in self.selected_atoms if i < len(self.molecule.atoms)]
+        if not sel:
+            return
+        dx, dy = cur.x() - prev.x(), cur.y() - prev.y()
+        if self._drag_mode == "sel_move":
+            # Under perspective a pixel is worth less far away: scale the step
+            # at the grabbed atom's depth, so it stays under the cursor
+            grab = (self._drag_atom_idx if self._drag_atom_idx is not None
+                    and self._drag_atom_idx < len(self.molecule.atoms) else sel[0])
+            _, _, zf = self._project_point(self.molecule.atoms[grab].pos)
+            s = self.base_scale * self._zoom * zf
+            shift = self._rot.T @ np.array([dx / s, -dy / s, 0.0])
+            rigid_transform(self.molecule, sel, shift=shift)
+            return
+        if self._sel_pivot is None:
+            return
+        if self._drag_mode == "sel_rotate":
+            sens = 0.008
+            ax, ay = dy * sens, dx * sens
+            cx, sx = math.cos(ax), math.sin(ax)
+            cy, sy = math.cos(ay), math.sin(ay)
+            Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+            Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+            r_view = Rx @ Ry
+        else:   # sel_spin: the angle the cursor turned around the pivot
+            px, py, _ = self._project_point(self._sel_pivot)
+            a0 = math.atan2(-(prev.y() - py), prev.x() - px)
+            a1 = math.atan2(-(cur.y() - py), cur.x() - px)
+            da = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
+            c, s_ = math.cos(da), math.sin(da)
+            r_view = np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])
+        # The same turn, written in molecule coordinates
+        r_mol = self._rot.T @ r_view @ self._rot
+        rigid_transform(self.molecule, sel, rot=r_mol, pivot=self._sel_pivot)
+
     def _draw_bond_rotation_ring(self, p: QPainter):
         """Red circular arrow wrapped around the bond being Shift+dragged.
 
@@ -6141,7 +6463,7 @@ class MoleculeCanvas(QSvgWidget):
         rotation and zoom. Widget overlay only: never part of the SVG.
         """
         bond = self.molecule.bonds[self._bond_rot_idx]
-        centered = center_positions(self.molecule.atoms)
+        centered = center_positions(self.molecule.atoms, self.view_origin)
         mid = (centered[bond.i] + centered[bond.j]) / 2
         axis = self._align_axis
         s = self.base_scale * self._zoom
@@ -6214,6 +6536,23 @@ class MoleculeCanvas(QSvgWidget):
         return self.build_mode or self.selection_mode or self.align_mode or self.paint_mode or self.measure_mode
 
     def mouseDoubleClickEvent(self, event):
+        if (self.selection_mode and self.molecule is not None
+                and event.button() == Qt.MouseButton.LeftButton):
+            # Double-click an atom: select its group, or (no group) every atom
+            # bonded to it — a whole molecule, ready to move or copy
+            idx = self._get_hit_atom(event.position().toPoint())
+            if idx is not None:
+                grp = self.molecule.atoms[idx].group
+                whole = (group_atoms(self.molecule, grp) if grp is not None
+                         else connected_atoms(self.molecule, idx))
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    self.selected_atoms |= set(whole)
+                else:
+                    self.selected_atoms = set(whole)
+                self._sel_press_idx = None
+                self.request_render()
+            event.accept()
+            return
         if self.molecule is None or self._any_mode_active():
             return
         if event.button() == Qt.MouseButton.LeftButton:
@@ -6241,7 +6580,8 @@ class MoleculeCanvas(QSvgWidget):
             if rect.width() > 5 and rect.height() > 5 and self.molecule:
                 atoms, _ = project_molecule(
                     self.molecule, self._rot, self._pan[0], self._pan[1],
-                    self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale
+                    self.width(), self.height(), self.base_scale * self._zoom, self.atom_scale,
+                    origin=self.view_origin
                 )
                 for i, (ax, ay, az, ar) in enumerate(atoms):
                     if rect.contains(ax, ay):
@@ -6287,9 +6627,7 @@ class MoleculeCanvas(QSvgWidget):
                 self.requestHistorySave.emit()
                 # Add new atom and bond
                 loc = self._unproject(event.position().toPoint())
-                pos_arr = np.array([[a.x, a.y, a.z] for a in self.molecule.atoms])
-                centroid = pos_arr.mean(axis=0)
-                abs_pos = loc + centroid
+                abs_pos = loc + self._view_center()
                 new_idx = len(self.molecule.atoms)
                 self.molecule.atoms.append(Atom(self.build_element, abs_pos[0], abs_pos[1], abs_pos[2]))
                 self.molecule.bonds.append(Bond(self._bonding_from, new_idx))
@@ -6307,7 +6645,8 @@ class MoleculeCanvas(QSvgWidget):
             self.request_render()
             return
 
-        was_atom_drag = self._drag_mode == "atom"
+        was_atom_drag = self._drag_mode in ("atom", "sel_move", "sel_rotate", "sel_spin")
+        self._sel_pivot = None
         if self._bond_rot_idx is not None:
             self._bond_rot_idx = None
             self.update()   # clear the bond-rotation ring
@@ -6320,8 +6659,8 @@ class MoleculeCanvas(QSvgWidget):
                 self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
             else:
                 self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
-        elif self.align_mode:
-            self._update_cursor(event.position().toPoint(), Qt.KeyboardModifier.NoModifier)
+        elif self.align_mode or self.selection_mode:
+            self._update_cursor(event.position().toPoint(), event.modifiers())
         else:
             self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
         self.request_render(delay_ms=0)
@@ -6927,6 +7266,13 @@ class MainWindow(QMainWindow):
         "build_mode": "B",
         "align_mode": "A",
         "measure_mode": "M",
+        "copy_atoms": _mod("Ctrl+C"),
+        "paste_atoms": _mod("Ctrl+V"),
+        "delete_atoms": "Delete",
+        "select_group": "",
+        "group_atoms": _mod("Ctrl+G"),
+        "ungroup_atoms": _mod("Ctrl+Shift+G"),
+        "rename_group": "",
         "reset_view": "R",
         "reset_xyz_axes": "Shift+R",
         "preset_xy_plane": "",
@@ -6967,6 +7313,7 @@ class MainWindow(QMainWindow):
 
     ALT_SHORTCUT_DEFAULTS = {
         "redo": _mod("Ctrl+Y"),
+        "delete_atoms": "Backspace",
         "chem_mode": "Tab",
     }
 
@@ -7183,6 +7530,43 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(act_measure_toggle)
         self._act_measure_toggle = act_measure_toggle
         self._shortcut_actions["measure_mode"] = act_measure_toggle
+
+        # Combining molecules: copy/paste atoms, groups (see _paste_atoms)
+        edit_menu.addSeparator()
+        def atom_action(aid, label, slot, shortcut="", tip=""):
+            act = QAction(label, self)
+            if shortcut:
+                act.setShortcut(shortcut)
+            if tip:
+                act.setToolTip(tip)
+                act.setStatusTip(tip)
+            act.triggered.connect(slot)
+            edit_menu.addAction(act)
+            self._shortcut_actions[aid] = act
+            return act
+        self._act_copy_atoms = atom_action(
+            "copy_atoms", "&Copy Atoms", self._copy_atoms, _mod("Ctrl+C"),
+            "Copy the selected atoms and the bonds between them")
+        self._act_paste_atoms = atom_action(
+            "paste_atoms", "&Paste Atoms", self._paste_atoms, _mod("Ctrl+V"),
+            "Add atoms copied from a Molvector view beside the molecule, as a new group "
+            "(the atoms already there become a group too), selected to be moved")
+        self._act_delete_atoms = atom_action(
+            "delete_atoms", "&Delete Atoms", self._delete_selected_atoms, "Delete",
+            "Delete the selected atoms and their bonds")
+        self._act_delete_atoms.setShortcuts([QKeySequence("Delete"), QKeySequence("Backspace")])
+        self._act_select_group = atom_action(
+            "select_group", "Select &Whole Group / Molecule", self._select_whole_group, "",
+            "Extend the selection to the groups of the selected atoms (or, without a group, every atom bonded to them)")
+        self._act_group_atoms = atom_action(
+            "group_atoms", "&Group Selected Atoms", self._group_selected_atoms, _mod("Ctrl+G"),
+            "Make the selected atoms a group, kept together in the atom list")
+        self._act_ungroup_atoms = atom_action(
+            "ungroup_atoms", "&Ungroup Selected Atoms", self._ungroup_selected_atoms, _mod("Ctrl+Shift+G"),
+            "Take the selected atoms out of their groups")
+        self._act_rename_group = atom_action(
+            "rename_group", "&Rename Group…", self._rename_selected_group, "",
+            "Rename the group of the selected atoms")
 
         # ── View ──
         view_menu = mb.addMenu("&View")
@@ -7528,6 +7912,15 @@ class MainWindow(QMainWindow):
         self._act_clear_paint.setToolTip("Remove paint from all atoms")
         self._act_clear_paint.triggered.connect(self._clear_paint)
         self._selection_toolbar.addAction(self._act_clear_paint)
+        self._selection_toolbar.addSeparator()
+        for label, act in (("Copy", self._act_copy_atoms), ("Paste", self._act_paste_atoms),
+                           ("Group", self._act_group_atoms), ("Ungroup", self._act_ungroup_atoms),
+                           ("Delete", self._act_delete_atoms)):
+            btn = QToolButton()
+            btn.setDefaultAction(act)
+            btn.setText(label)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            self._selection_toolbar.addWidget(btn)
         self.addToolBar(self._selection_toolbar)
         self._selection_toolbar.setVisible(False)
 
@@ -7717,6 +8110,13 @@ class MainWindow(QMainWindow):
         self._legend.elementColorChanged.connect(self._on_legend_color_changed)
         self._legend.atomColorChanged.connect(self._on_atom_color_changed)
         sl.addWidget(self._legend)
+
+        # Groups (see GroupsPanel), only while the molecule has some
+        self._groups_panel = GroupsPanel()
+        self._groups_panel.groupSelected.connect(self._on_group_clicked)
+        self._groups_panel.groupRenameRequested.connect(self._ask_rename_group)
+        self._groups_panel.groupUngroupRequested.connect(self._ungroup_group)
+        sl.addWidget(self._groups_panel)
         sl.addStretch()
 
         # Quick SVG export drag widget (toggle in Settings > General)
@@ -7805,6 +8205,7 @@ class MainWindow(QMainWindow):
         pane.canvas.rotationChanged.connect(if_active(self._on_rotation_changed))
         pane.canvas.moleculeChanged.connect(if_active(self._on_structure_changed))
         pane.canvas.requestHistorySave.connect(if_active(self._save_history))
+        pane.canvas.selectionChanged.connect(if_active(self._on_canvas_selection_changed))
         pane.chem_canvas.moleculeChanged.connect(if_active(self._on_chem_structure_changed))
         pane.chem_canvas.requestHistorySave.connect(if_active(self._save_history))
         pane.chem_canvas.viewChanged.connect(if_active(self._on_chem_view_changed))
@@ -7819,6 +8220,8 @@ class MainWindow(QMainWindow):
         pane.stack = lay
         for canvas in (pane.canvas, pane.chem_canvas):
             canvas.fileDropped.connect(lambda path: self._load_into_pane(pane, path))
+            canvas.fragmentDropped.connect(
+                lambda data, pos, c=canvas: self._drop_fragment(pane, data, c, pos))
             canvas.installEventFilter(self)   # a click in Split View makes its pane the active one
             canvas.request_render = self._hooked_render(pane, canvas.request_render)
             # Half the canvases' own minimum width: two side by side then fit
@@ -7926,9 +8329,13 @@ class MainWindow(QMainWindow):
             self._hint.setText("Drag  rotate\nRight-drag  pan\nShift+drag  rotate ard. bond\nScroll  zoom")
 
     def _load_into_pane(self, pane: _ViewPane, path: str):
-        """A file dropped on a pane opens there."""
+        """A file dropped on a pane opens there (with Shift: joins its
+        molecule as a new group, see _import_as_group)."""
         self._set_active_pane(pane)
-        self._load_and_display(path)
+        if self._shift_held():
+            self._import_as_group(path)
+        else:
+            self._load_and_display(path)
 
     def _on_view_switch_clicked(self, pane: _ViewPane, to_2d: bool):
         """A pane's 3D/2D switch was flipped: that pane shows its other view."""
@@ -8268,6 +8675,8 @@ class MainWindow(QMainWindow):
         if dst.chem_mode:
             self._sync_chem_view(keep_view=True, pane=dst)
             dst.chem_canvas._zoom = src.canvas._zoom   # a refit inside may have reset it
+        dst.canvas.view_origin = (None if src.canvas.view_origin is None
+                                  else src.canvas.view_origin.copy())
         if src.chem_mode == dst.chem_mode:
             dst.shown_canvas()._pan = src.shown_canvas()._pan.copy()
         dst.shown_canvas().request_render()
@@ -8324,22 +8733,30 @@ class MainWindow(QMainWindow):
     # ── drag and drop ─────────────────────────────────────────────────────────
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if event.mimeData().hasUrls() or event.mimeData().hasFormat(FRAGMENT_MIME):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
+        if event.mimeData().hasUrls() or event.mimeData().hasFormat(FRAGMENT_MIME):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
+        md = event.mimeData()
+        if md.hasFormat(FRAGMENT_MIME):
+            self._drop_fragment(self._active_pane, bytes(md.data(FRAGMENT_MIME)))
+            event.acceptProposedAction()
+            return
         urls = event.mimeData().urls()
         if urls and urls[0].isLocalFile():
             path = urls[0].toLocalFile()
-            self._load_and_display(path)
+            if self._shift_held() or (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                self._import_as_group(path)
+            else:
+                self._load_and_display(path)
             event.acceptProposedAction()
         else:
             event.ignore()
@@ -8840,6 +9257,8 @@ class MainWindow(QMainWindow):
             f"{len(mol.bonds)} bonds  |  {mass:.3f} uma  [{src}]"
         )
         self._legend.update_for(mol, self._color_overrides)
+        self._groups_panel.update_for(mol)
+        self._groups_panel.set_selection(self._canvas.selected_atoms)
         self._update_quick_svg_widget()
 
     def _show_molecule_info(self):
@@ -9409,8 +9828,12 @@ class MainWindow(QMainWindow):
             self._status.showMessage("Build: Left-click add atom · Drag to bond · Click bond change order · Scroll zoom")
             self._hint.setText("Left-click  add atom\nDrag  bond atoms\nClick bond  change order\nAlt (Opt)+drag  move atom")
         elif self._canvas.selection_mode:
-            self._status.showMessage("Selection: Click select atom · Drag rectangle-select · Drag atom move selection · Scroll zoom")
-            self._hint.setText("Click  select atom\nDrag  rectangle-select\nDrag atom  move selection")
+            self._status.showMessage(
+                f"Selection: Click select atom · Double-click select molecule/group · Drag rectangle-select · "
+                f"Drag atom move selection · {ALT_CLICK_HINT.replace('click', 'drag')} rotate it "
+                f"(+Shift: in screen plane) · Edit menu: copy, paste, group")
+            self._hint.setText("Click  select atom\nDouble-click  select molecule\nDrag  rectangle-select\n"
+                               "Drag atom  move selection\nAlt/Ctrl+drag  rotate it")
         elif self._canvas.align_mode:
             self._status.showMessage(f"Align: Click bond align vertically · Shift+click align horizontally · {ALT_CLICK_HINT} atoms to mark for plane alignment")
             self._hint.setText(f"Click bond  align vertically\nShift+click  align horizontally\n{ALT_CLICK_HINT}  mark atoms for plane")
@@ -10027,6 +10450,382 @@ class MainWindow(QMainWindow):
         self._update_info_panel(self._canvas.molecule)
         self._canvas.request_render()
 
+    # ── combining molecules: copy/paste atoms, groups, Shift+drop ──────────
+
+    @staticmethod
+    def _shift_held() -> bool:
+        return shift_key_down()
+
+    def _selected_indices(self) -> List[int]:
+        """The atoms selected in the view on screen (3D or 2D)."""
+        mol = self._canvas.molecule
+        if mol is None:
+            return []
+        return sorted(i for i in self._active_canvas().selected_atoms if 0 <= i < len(mol.atoms))
+
+    def _need_3d(self, what: str) -> bool:
+        if self._chem_mode:
+            self.show_notification(f"Switch to the 3D view to {what}.", "warning")
+            return False
+        return True
+
+    def _need_selection(self, what: str) -> Optional[List[int]]:
+        sel = self._selected_indices()
+        if not sel:
+            self.show_notification(
+                f"Select atoms first to {what} (Selection mode; double-click an atom selects its whole molecule).",
+                "warning")
+            return None
+        return sel
+
+    def _panes_showing(self, mol) -> list:
+        return [p for p in self._panes if p.canvas is not None and p.canvas.molecule is mol]
+
+    def _remap_atom_state(self, mol, new_of: Dict[int, int], n_new: int):
+        """After atoms were reordered, deleted or added: carry each view's
+        index-keyed state (selection, measurements, vectors, 2D paint) over
+        to the new atom indices, dropping what pointed at deleted atoms."""
+        m = lambda idx: {new_of[i] for i in idx if i in new_of}
+        for pane in self._panes_showing(mol):
+            c = pane.canvas
+            c.selected_atoms = m(c.selected_atoms)
+            c._green_atoms = m(c._green_atoms)
+            c._measure_atoms = [[new_of[i] for i in pr] for pr in c._measure_atoms
+                                if all(i in new_of for i in pr)]
+            c._angle_atoms = [[new_of[i] for i in tr] for tr in c._angle_atoms
+                              if all(i in new_of for i in tr)]
+            c._measure_from = None
+            c._angle_leg1 = None
+            if c.active_vectors is not None:
+                vec = np.zeros((n_new, 3))
+                for old, new in new_of.items():
+                    if old < len(c.active_vectors):
+                        vec[new] = c.active_vectors[old]
+                c.active_vectors = vec
+            if c.arrows:
+                c.arrows = [(new_of[a[0]], *a[1:]) for a in c.arrows if a[0] in new_of]
+            cc = pane.chem_canvas
+            cc.selected_atoms = m(cc.selected_atoms)
+            cc._green_atoms = m(cc._green_atoms)
+            cc.atom_paint = {new_of[i]: col for i, col in cc.atom_paint.items() if i in new_of}
+            pane.chem_view_dirty = True
+
+    def _after_atoms_edit(self, message: str = ""):
+        """Refresh views and panels after an edit made from the window."""
+        for pane in self._panes_showing(self._canvas.molecule):
+            pane.canvas.request_render()
+        self._on_structure_changed()
+        self._groups_panel.set_selection(self._canvas.selected_atoms)
+        if message:
+            self._status.showMessage(message)
+
+    def _on_canvas_selection_changed(self):
+        self._groups_panel.set_selection(self._canvas.selected_atoms)
+
+    def _on_group_clicked(self, name: str, add: bool):
+        """A group clicked in the Groups panel: select its atoms ("" : the
+        atoms in no group); with Shift, add them to the selection."""
+        mol = self._canvas.molecule
+        if mol is None:
+            return
+        atoms = set(group_atoms(mol, name) if name else
+                    (i for i, a in enumerate(mol.atoms) if a.group is None))
+        if add:
+            atoms |= set(self._active_canvas().selected_atoms)
+        self._select_atoms(atoms)
+        self._groups_panel.set_selection(atoms)
+
+    def _select_atoms(self, atoms: set):
+        """Select *atoms* in the views, in Selection mode."""
+        if self._canvas.molecule is None:
+            return
+        if not self._act_select_toggle.isChecked():
+            self._toggle_selection_mode(True)
+        self._canvas.selected_atoms = set(atoms)
+        self._canvas._last_emitted_selection = frozenset(atoms)   # no echo back to the panel
+        self._chem_canvas.selected_atoms = set(atoms)
+        self._active_canvas().request_render()
+        if self._chem_mode:
+            self._chem_canvas.update()
+
+    def _copy_atoms(self):
+        sel = self._need_selection("copy them")
+        if sel is None:
+            return
+        mol = self._canvas.molecule
+        data = fragment_to_dict(mol, sel)
+        mime = QMimeData()
+        mime.setData(FRAGMENT_MIME, QByteArray(json.dumps(data).encode("utf-8")))
+        frag = fragment_from_dict(data)
+        frag.name = f"{chemical_formula(frag)} (copied from Molvector)"
+        mime.setText(save_xyz(frag))   # other programs get XYZ
+        QApplication.clipboard().setMimeData(mime)
+        self._status.showMessage(f"Copied {len(sel)} atom{'s' if len(sel) != 1 else ''} "
+                                 f"({chemical_formula(frag)}) — Paste adds them as a new group.")
+
+    def _clipboard_fragment(self) -> Optional[Molecule]:
+        """The atoms on the clipboard: Molvector's own copy, or XYZ text."""
+        md = QApplication.clipboard().mimeData()
+        if md is None:
+            return None
+        if md.hasFormat(FRAGMENT_MIME):
+            try:
+                return fragment_from_dict(json.loads(bytes(md.data(FRAGMENT_MIME)).decode("utf-8")))
+            except (ValueError, KeyError, TypeError):
+                return None
+        if md.hasText():
+            text = md.text().strip()
+            lines = text.splitlines()
+            if lines and not lines[0].strip().isdigit():
+                # Bare "El x y z" lines: give them the XYZ header
+                text = f"{len(lines)}\npasted\n" + text
+            try:
+                frag = parse_xyz(text, name="pasted")
+            except Exception:
+                return None
+            if frag and frag.atoms:
+                infer_bonds(frag)
+                return frag
+        return None
+
+    def _paste_atoms(self):
+        """Edit > Paste Atoms: atoms copied from a Molvector view (this
+        window's 3D or 2D view, the other Split View pane, or another
+        Molvector window), or XYZ text, join the molecule as a new group, as
+        a Shift+dropped file does: the atoms already there become a group too."""
+        frag = self._clipboard_fragment()
+        if frag is None or not frag.atoms:
+            self.show_notification("Nothing to paste: copy atoms first (or XYZ coordinates).", "warning")
+            return
+        if self._chem_mode:
+            self._toggle_chem_mode(False)   # placed, moved and turned in 3D
+        self._add_fragment(frag, chemical_formula(frag), what="Pasted", group_existing=True)
+
+    def _import_as_group(self, path: str):
+        """Shift+drop: add a file's molecule beside the one on screen as a new
+        group; atoms on screen that have no group become a group too, so the
+        two molecules can be moved, turned and selected apart."""
+        mol = self._canvas.molecule
+        if mol is None or not mol.atoms:
+            self._load_and_display(path)
+            return
+        if self._chem_mode:
+            self._toggle_chem_mode(False)
+        try:
+            frag, _src = self._load_mol_from_path(path)
+        except Exception as e:
+            log_path = _log_error(f"Failed to load {path}", e)
+            self.show_notification("Failed to load file.", "error", 0, log_file=log_path)
+            return
+        name = os.path.splitext(os.path.basename(path))[0]
+        self._add_fragment(frag, name, what="Imported", group_existing=True)
+
+    def _drop_fragment(self, pane: _ViewPane, data: bytes, canvas=None, pos: Optional[QPoint] = None):
+        """Atoms dragged out of a view (MoleculeCanvas._drag_atoms_out) and
+        dropped here: they join the molecule of *pane* as a new group, like a
+        Shift+dropped file; on a 3D view, centred where they were dropped."""
+        try:
+            frag = fragment_from_dict(json.loads(data.decode("utf-8")))
+        except (ValueError, KeyError, TypeError):
+            self.show_notification("Could not read the dropped atoms.", "error")
+            return
+        if not frag.atoms:
+            return
+        self._set_active_pane(pane)
+        at = None
+        if self._chem_mode:
+            self._toggle_chem_mode(False)
+        elif canvas is pane.canvas and pos is not None and canvas.molecule is not None and canvas.molecule.atoms:
+            canvas.lock_view_origin()
+            at = canvas._unproject(pos) + canvas._view_center()
+        self._add_fragment(frag, chemical_formula(frag), what="Dropped", group_existing=True, at=at)
+
+    def _add_fragment(self, frag: Molecule, base_name: str, what: str = "Pasted",
+                      group_existing: bool = False, at: Optional[np.ndarray] = None):
+        """Add *frag* as a new group beside the molecule on screen (or as the
+        molecule, if there is none), selected in Selection mode, ready to be
+        moved (drag) or turned (Alt/Ctrl+drag) into place."""
+        c = self._canvas
+        mol = c.molecule
+        if mol is None or not mol.atoms:
+            new = Molecule(frag.name or base_name, atoms=[], bonds=[])
+            group = unique_group_name(new, base_name)
+            if c.molecule is not None:
+                self._save_history()
+            merge_fragment(new, frag, group=group)
+            self._display_loaded_molecule(new, "Pasted", "")
+            c.selected_atoms = set(range(len(new.atoms)))
+            if not self._act_select_toggle.isChecked():
+                self._toggle_selection_mode(True)
+            self._after_atoms_edit(f"{what} {len(new.atoms)} atoms as group “{group}”.")
+            return
+
+        self._save_history()
+        c.lock_view_origin()   # what is there stays where it is on screen
+        old_name = None
+        if group_existing and any(a.group is None for a in mol.atoms):
+            old_name = unique_group_name(mol, os.path.splitext(os.path.basename(self._current_path))[0]
+                                         if self._current_path else chemical_formula(mol))
+            for a in mol.atoms:
+                if a.group is None:
+                    a.group = old_name
+            self._remap_atom_state(mol, regroup(mol), len(mol.atoms))
+
+        if at is not None:
+            # Centred on the point it was dropped at
+            shift = at - np.array([a.pos for a in frag.atoms]).mean(axis=0)
+        else:
+            # Put the new atoms to the right of the molecule as seen on screen,
+            # level with its centre, with a gap of about two bond lengths
+            R = c._rot
+            here = np.array([a.pos for a in mol.atoms]) @ R.T
+            there = np.array([a.pos for a in frag.atoms]) @ R.T
+            shift_view = np.array([
+                here[:, 0].max() - there[:, 0].min() + 3.0,
+                here[:, 1].mean() - there[:, 1].mean(),
+                here[:, 2].mean() - there[:, 2].mean(),
+            ])
+            shift = R.T @ shift_view
+        for a in frag.atoms:
+            a.x, a.y, a.z = a.x + shift[0], a.y + shift[1], a.z + shift[2]
+
+        group = unique_group_name(mol, base_name)
+        n_old = len(mol.atoms)
+        new_idx = merge_fragment(mol, frag, group=group)
+        self._remap_atom_state(mol, {i: i for i in range(n_old)}, len(mol.atoms))
+        c.selected_atoms = set(new_idx)
+        if at is None:
+            # Frame the assembly: centre the view on it, zoom out if it overflows
+            c.view_origin = np.array([a.pos for a in mol.atoms]).mean(axis=0)
+            c._pan = np.array([0.0, 0.0])
+            self._fit_atoms_in_view(c)
+        if not self._act_select_toggle.isChecked():
+            self._toggle_selection_mode(True)
+        also = f"; the molecule already there is group “{old_name}”" if old_name else ""
+        self._after_atoms_edit(
+            f"{what} {len(new_idx)} atoms as group “{group}”{also} — drag to move it, "
+            f"Alt/Ctrl+drag to turn it, Alt/Ctrl+Shift+drag to turn it in the screen plane.")
+
+    def _fit_atoms_in_view(self, c):
+        """Zoom out if some atoms are off screen."""
+        if not c.molecule or not c.molecule.atoms:
+            return
+        w, h = max(c.width(), 1), max(c.height(), 1)
+        cx, cy = w / 2 + c._pan[0], h / 2 + c._pan[1]
+        need = 1.0
+        for a in c.molecule.atoms:
+            px, py, _ = c._project_point(a.pos)
+            margin = 30
+            for d, half in ((px - cx, w / 2 - margin), (py - cy, h / 2 - margin)):
+                if abs(d) > half > 0:
+                    need = max(need, abs(d) / half)
+        if need > 1.0:
+            pct = max(self._zoom_slider.minimum(), int(c._zoom * 100 / need))
+            self._zoom_slider.setValue(pct)
+
+    def _delete_selected_atoms(self):
+        if not self._need_3d("delete atoms"):
+            return
+        sel = self._need_selection("delete them")
+        if sel is None:
+            return
+        mol = self._canvas.molecule
+        self._save_history()
+        self._canvas.lock_view_origin()
+        new_of = delete_atoms(mol, sel)
+        for pane in self._panes_showing(mol):
+            pane.canvas.dipole_arrow_3d = None
+        self._remap_atom_state(mol, new_of, len(mol.atoms))
+        self._after_atoms_edit(f"Deleted {len(sel)} atom{'s' if len(sel) != 1 else ''}.")
+
+    def _select_whole_group(self):
+        sel = self._need_selection("extend the selection")
+        if sel is None:
+            return
+        mol = self._canvas.molecule
+        whole = set()
+        for i in sel:
+            g = mol.atoms[i].group
+            whole.update(group_atoms(mol, g) if g is not None else connected_atoms(mol, i))
+        self._select_atoms(whole)
+        self._groups_panel.set_selection(whole)
+
+    def _group_selected_atoms(self):
+        if not self._need_3d("group atoms"):
+            return
+        sel = self._need_selection("group them")
+        if sel is None:
+            return
+        mol = self._canvas.molecule
+        frag = Molecule("", atoms=[mol.atoms[i] for i in sel])
+        name, ok = QInputDialog.getText(self, "Group Selected Atoms", "Group name:",
+                                        text=unique_group_name(mol, chemical_formula(frag)))
+        if not ok:
+            return
+        name = name.strip() or unique_group_name(mol, "Group")
+        self._save_history()
+        for i in sel:
+            mol.atoms[i].group = name
+        self._remap_atom_state(mol, regroup(mol), len(mol.atoms))
+        self._after_atoms_edit(f"Group “{name}”: {len(group_atoms(mol, name))} atoms.")
+
+    def _ungroup_selected_atoms(self):
+        if not self._need_3d("ungroup atoms"):
+            return
+        sel = self._need_selection("ungroup them")
+        if sel is None:
+            return
+        mol = self._canvas.molecule
+        if all(mol.atoms[i].group is None for i in sel):
+            self._status.showMessage("The selected atoms are in no group.")
+            return
+        self._save_history()
+        for i in sel:
+            mol.atoms[i].group = None
+        self._after_atoms_edit(f"Took {len(sel)} atom{'s' if len(sel) != 1 else ''} out of their groups.")
+
+    def _rename_selected_group(self):
+        sel = self._need_selection("rename their group")
+        if sel is None:
+            return
+        mol = self._canvas.molecule
+        groups = list(dict.fromkeys(mol.atoms[i].group for i in sel if mol.atoms[i].group is not None))
+        if len(groups) != 1:
+            self.show_notification("Select atoms of one group to rename it.", "warning")
+            return
+        new, ok = QInputDialog.getText(self, "Rename Group", "Group name:", text=groups[0])
+        if ok and new.strip():
+            self._rename_group(groups[0], new.strip())
+
+    def _ask_rename_group(self, name: str):
+        new, ok = QInputDialog.getText(self, "Rename Group", "Group name:", text=name)
+        if ok and new.strip():
+            self._rename_group(name, new.strip())
+
+    def _ungroup_group(self, name: str):
+        mol = self._canvas.molecule
+        if mol is None or not self._need_3d("ungroup atoms"):
+            return
+        members = group_atoms(mol, name)
+        if not members:
+            return
+        self._save_history()
+        for i in members:
+            mol.atoms[i].group = None
+        self._after_atoms_edit(f"Ungrouped “{name}” ({len(members)} atoms).")
+
+    def _rename_group(self, old: str, new: str):
+        mol = self._canvas.molecule
+        if mol is None or old == new:
+            return
+        if new in molecule_groups(mol):
+            new = unique_group_name(mol, new)
+        self._save_history()
+        for a in mol.atoms:
+            if a.group == old:
+                a.group = new
+        self._after_atoms_edit(f"Group “{old}” renamed “{new}”.")
+
     def _save_history(self):
         import copy
         if self._canvas.molecule:
@@ -10460,7 +11259,8 @@ class MainWindow(QMainWindow):
                          **({"label_color": a.label_color} if a.label_color else {}),
                          **({"label_bold": a.label_bold} if a.label_bold is not None else {}),
                          **({"show_h": True} if a.show_h else {}),
-                         **({"numbers": a.numbers} if a.numbers else {})}
+                         **({"numbers": a.numbers} if a.numbers else {}),
+                         **({"group": a.group} if a.group is not None else {})}
                         for a in mol.atoms
                     ],
                     "bonds": [
