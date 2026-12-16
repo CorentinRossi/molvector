@@ -7333,7 +7333,7 @@ class MainWindow(QMainWindow):
         self._act_chem_hydrogens = act_chem_hydrogens
         self._shortcut_actions["chem_show_hydrogens"] = act_chem_hydrogens
 
-        act_chem_sel_h = QAction("Show H on Selected Atoms", self)
+        act_chem_sel_h = QAction("Show/Hide H on Selected Atoms", self)
         act_chem_sel_h.setToolTip("Draw the hydrogens of the selected atoms explicitly (or hide them again "
                                   "if they all show theirs), even with Show Hydrogens off")
         act_chem_sel_h.triggered.connect(self._toggle_h_on_selected)

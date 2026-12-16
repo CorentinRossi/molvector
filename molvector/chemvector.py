@@ -2318,11 +2318,15 @@ def render_chemvector(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _apply_drawn_stereo(mol: Molecule, bond_info: BondInfo) -> None:
-    """Bonds drawn as wedge/hash in 2D build mode keep that look over whatever the layout perceived."""
+    """Bonds drawn as wedge/hash (or made plain) in 2D build mode keep that
+    look over whatever the layout perceived."""
     for bi, b in enumerate(mol.bonds):
         stereo = getattr(b, "stereo", None)
         if stereo in ("wedge", "hash"):
             bond_info[bi] = {"kind": stereo, "apex": b.i, "order": 1}
+        elif stereo == "plain" and bi in bond_info:
+            bond_info[bi]["kind"] = "none"
+            bond_info[bi]["apex"] = b.i
 
 
 def _rot_z(a: float) -> np.ndarray:
@@ -3146,30 +3150,52 @@ class ChemCanvas(QSvgWidget):
         return {"double": (2, None), "triple": (3, None),
                 "wedge": (1, "wedge"), "hash": (1, "hash")}.get(self.bond_type, (1, None))
 
-    def _apply_bond_type(self, bi: int) -> bool:
+    def _shown_bond_style(self, bi: int) -> str:
+        """How bond *bi* is drawn now: "wedge", "hash" (stored, or perceived
+        from the 3D geometry) or "none"."""
+        bond = self.molecule.bonds[bi]
+        if bond.stereo in ("wedge", "hash"):
+            return bond.stereo
+        if bond.stereo == "plain":
+            return "none"
+        kind = self._bond_info.get(bi, {}).get("kind", "none")
+        return kind if kind in ("wedge", "hash") else "none"
+
+    def _apply_bond_type(self, bi: int, apex: Optional[int] = None) -> bool:
         """
-        A click on bond *bi* in build mode: Regular cycles its order (or
-        first clears a wedge/hash); Double/Triple set that order; Wedge/Hash
-        make it one, or flip its direction when it already is. Returns
-        whether anything changed.
+        Bond *bi* clicked (or drawn over again) with the current bond type.
+        A different style replaces the bond's look and keeps its order: a
+        Regular click on a wedge/hash makes it plain, Wedge/Hash on a plain
+        or opposite bond make it that, Double/Triple set that order. The same
+        style acts again: Regular cycles the order, Wedge/Hash flip their
+        direction. *apex* (a bond drawn from that atom) puts a wedge/hash's
+        narrow end there instead of flipping. Returns whether anything changed.
         """
         bond = self.molecule.bonds[bi]
         bt = self.bond_type
         if bt == "ring":
             return False
+        shown = self._shown_bond_style(bi)
         info = self._bond_info.setdefault(bi, {"kind": "none", "apex": bond.i, "order": bond.order})
         if bt in ("wedge", "hash"):
-            if bond.stereo == bt:
-                bond.i, bond.j = bond.j, bond.i   # narrow end goes to the other atom
+            narrow = info.get("apex", bond.i) if bond.stereo is None else bond.i
+            if apex is not None:
+                narrow = apex
+            elif shown == bt:
+                narrow = bond.j if narrow == bond.i else bond.i   # same style: flip it
+            if narrow != bond.i:
+                bond.i, bond.j = bond.j, bond.i
             bond.stereo = bt
             bond.order = 1
             info.update(kind=bt, apex=bond.i, order=1)
             info.pop("inside", None)
             _annotate_double_bond_insets(self.molecule, self._positions, self._bond_info)
             return True
-        if bond.stereo:
-            bond.stereo = None
-            info["kind"] = "none"
+        if shown != "none":
+            # A wedge/hash clicked with a plain style: make it plain — and
+            # keep it plain even where the 3D geometry would draw it in perspective.
+            bond.stereo = "plain"
+            info.update(kind="none", apex=bond.i)
             if bt == "single":
                 _annotate_double_bond_insets(self.molecule, self._positions, self._bond_info)
                 return True
@@ -3177,6 +3203,8 @@ class ChemCanvas(QSvgWidget):
             self._cycle_bond_order(bi)
             return True
         order = 2 if bt == "double" else 3
+        if bond.order == order and shown == "none":
+            return False
         bond.order = order
         info.update(kind="none", order=order)
         _annotate_double_bond_insets(self.molecule, self._positions, self._bond_info)
@@ -3597,8 +3625,14 @@ class ChemCanvas(QSvgWidget):
                 self._apply_auto_h([self.molecule.atoms[self._bonding_from]])
                 self.moleculeChanged.emit()
             elif end_idx is not None:
+                existing = next((bi for bi, b in enumerate(self.molecule.bonds)
+                                 if {b.i, b.j} == {self._bonding_from, end_idx}), None)
                 self.requestHistorySave.emit()
-                self._add_bond(self._bonding_from, end_idx, order, stereo)
+                if existing is not None:
+                    # Already bonded: restyle that bond, never a second one on top.
+                    self._apply_bond_type(existing, apex=self._bonding_from)
+                else:
+                    self._add_bond(self._bonding_from, end_idx, order, stereo)
                 self._apply_auto_h([self.molecule.atoms[self._bonding_from], self.molecule.atoms[end_idx]])
                 self.moleculeChanged.emit()
             else:

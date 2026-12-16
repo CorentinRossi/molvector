@@ -273,7 +273,7 @@ class Atom:
     label_color: Optional[str] = None
     label_bold: Optional[bool] = None
     # 2D only: draw this atom's hydrogens explicitly even with Show
-    # Hydrogens off (View > 2D > Show H on Selected Atoms).
+    # Hydrogens off (2D Viewer > Show/Hide H on Selected Atoms).
     show_h: bool = False
     # Formal charge typed on the atom's label (Text tool, "NH_4^+"); setting
     # it shifts the molecule's total Molecule.charge by the same amount.
@@ -294,7 +294,8 @@ class Bond:
     j: int
     order: int = 1
     # 2D-drawn stereo bond: "wedge" (toward the viewer) or "hash" (away),
-    # narrow end at atom i. None lets the 2D layout perceive it from 3D.
+    # narrow end at atom i; "plain" is drawn plain whatever the 3D geometry.
+    # None lets the 2D layout perceive it from 3D.
     stereo: Optional[str] = None
 
 
