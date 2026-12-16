@@ -272,6 +272,9 @@ class Atom:
     # 2D label style set with the Text tool (None: default color / bold)
     label_color: Optional[str] = None
     label_bold: Optional[bool] = None
+    # 2D only: draw this atom's hydrogens explicitly even with Show
+    # Hydrogens off (View > 2D > Show H on Selected Atoms).
+    show_h: bool = False
     # Formal charge typed on the atom's label (Text tool, "NH_4^+"); setting
     # it shifts the molecule's total Molecule.charge by the same amount.
     charge: int = 0

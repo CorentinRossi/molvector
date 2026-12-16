@@ -6896,6 +6896,7 @@ class MainWindow(QMainWindow):
         "chem_reset_view": "",
         "chem_show_carbons": "",
         "chem_show_hydrogens": "",
+        "chem_show_h_selected": "",
         "chem_settings": "",
         "chem_check_aromaticity": "",
         "open_test": _mod("Ctrl+Shift+T"),
@@ -7331,6 +7332,13 @@ class MainWindow(QMainWindow):
         chem_menu.addAction(act_chem_hydrogens)
         self._act_chem_hydrogens = act_chem_hydrogens
         self._shortcut_actions["chem_show_hydrogens"] = act_chem_hydrogens
+
+        act_chem_sel_h = QAction("Show H on Selected Atoms", self)
+        act_chem_sel_h.setToolTip("Draw the hydrogens of the selected atoms explicitly (or hide them again "
+                                  "if they all show theirs), even with Show Hydrogens off")
+        act_chem_sel_h.triggered.connect(self._toggle_h_on_selected)
+        chem_menu.addAction(act_chem_sel_h)
+        self._shortcut_actions["chem_show_h_selected"] = act_chem_sel_h
 
         chem_menu.addSeparator()
 
@@ -9895,6 +9903,36 @@ class MainWindow(QMainWindow):
         self._chem_canvas.show_hydrogens = enabled
         self._chem_canvas.request_render()
 
+    def _toggle_h_on_selected(self):
+        """2D: show the hydrogens of the selected atoms explicitly — or, when
+        every selected atom already shows them, fold them back into the labels."""
+        canvas = self._chem_canvas
+        mol = canvas.molecule
+        if not self._chem_mode or mol is None:
+            return
+        if not canvas.selected_atoms:
+            self.show_notification("Select atoms in the 2D view first.", "info")
+            return
+        neighbors: Dict[int, List[int]] = {}
+        for b in mol.bonds:
+            neighbors.setdefault(b.i, []).append(b.j)
+            neighbors.setdefault(b.j, []).append(b.i)
+        hosts = [i for i in sorted(canvas.selected_atoms)
+                 if i < len(mol.atoms) and mol.atoms[i].element != "H"
+                 and any(mol.atoms[j].element == "H" for j in neighbors.get(i, ()))]
+        if not hosts:
+            self.show_notification("The selected atoms carry no hydrogen atoms.", "info")
+            return
+        show = not all(mol.atoms[i].show_h for i in hosts)
+        self._save_history()
+        for i in hosts:
+            mol.atoms[i].show_h = show
+        canvas.request_render()
+        n_h = sum(1 for i in hosts for j in neighbors[i] if mol.atoms[j].element == "H")
+        self._status.showMessage(
+            f"{'Showing' if show else 'Hiding'} {n_h} H on {len(hosts)} atom(s)"
+            + (" (Show Hydrogens is on: all H are drawn anyway)." if canvas.show_hydrogens else "."))
+
     def _check_chem_aromaticity(self):
         """2D Viewer only: perceive aromaticity from the molecule's current
         explicit (Kekulé) bond orders and show those rings as a circle in the
@@ -10360,6 +10398,7 @@ class MainWindow(QMainWindow):
                          **({"charge": a.charge} if a.charge else {}),
                          **({"label_color": a.label_color} if a.label_color else {}),
                          **({"label_bold": a.label_bold} if a.label_bold is not None else {}),
+                         **({"show_h": True} if a.show_h else {}),
                          **({"numbers": a.numbers} if a.numbers else {})}
                         for a in mol.atoms
                     ],

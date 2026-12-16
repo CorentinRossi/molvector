@@ -1519,12 +1519,16 @@ def _hydrogen_is_implicit(i: int, mol: Molecule) -> bool:
     readable when the 3D projection puts a short, out-of-plane X-H bond
     right on its atom's letter. A hydrogen bonded to another hydrogen (H2,
     H3+), to two atoms or to nothing stays explicit: there is no heavy atom
-    to fold it into.
+    to fold it into. So does one on an atom marked Atom.show_h (Show H on
+    Selected Atoms).
     """
     if mol.atoms[i].element != "H":
         return False
     neighbor_idx = [b.j if b.i == i else b.i for b in mol.bonds if b.i == i or b.j == i]
-    return len(neighbor_idx) == 1 and mol.atoms[neighbor_idx[0]].element != "H"
+    if len(neighbor_idx) != 1:
+        return False
+    host = mol.atoms[neighbor_idx[0]]
+    return host.element != "H" and not getattr(host, "show_h", False)
 
 
 # Clear space between a label's letters and the end of any bond reaching it,
