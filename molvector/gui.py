@@ -59,7 +59,7 @@ from PyQt6.QtWidgets import (
     QHeaderView, QTabWidget, QComboBox, QPlainTextEdit, QLineEdit,
     QButtonGroup, QRadioButton, QKeySequenceEdit, QToolButton,
     QGraphicsOpacityEffect, QAbstractButton,
-    QStyle, QStyleOptionComboBox, QStylePainter, QListWidget, QListWidgetItem,
+    QStyle, QStyleOptionComboBox, QStylePainter, QListWidget, QListWidgetItem, QInputDialog,
     QTreeWidget, QTreeWidgetItem, QProgressBar, QSplitter, QStackedLayout,
 )
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -2569,13 +2569,790 @@ class CalculationsDialog(QDialog):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# FILE TRANSFER (SSH / SCP) DIALOG
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _ssh_control_dir() -> Optional[str]:
+    """A private directory for SSH ControlMaster sockets, or None where
+    connection sharing isn't available (Windows OpenSSH has no ControlMaster)."""
+    if platform.system() == "Windows":
+        return None
+    # Short path: Unix socket paths are limited to ~104 bytes and %C adds 40.
+    d = f"/tmp/molvector-ssh-{os.getuid()}"
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.stat(d)
+        if st.st_uid != os.getuid():
+            return None
+        if st.st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except OSError:
+        return None
+    return d
+
+
+def _remote_cd(path: str) -> str:
+    """A POSIX `cd` to *path* on the server, keeping a leading ~ unquoted."""
+    if not path or path == "~":
+        return "cd"
+    if path.startswith("~/"):
+        return f'cd -- "$HOME"/{shlex.quote(path[2:])}'
+    return f"cd -- {shlex.quote(path)}"
+
+
+def _remote_join(base: str, name: str) -> str:
+    return name if name.startswith("/") else (base.rstrip("/") + "/" + name if base != "/" else "/" + name)
+
+
+class ScpTransferDialog(QDialog):
+    """Copy files between this computer and a server over SSH/SCP.
+
+    Connecting opens one shared SSH connection (ControlMaster) that browsing,
+    uploads and downloads reuse, so a password or 2FA code is typed only
+    once — in the Terminal, which has a real TTY for ssh's prompts. Key-based
+    logins connect without any prompt."""
+
+    SERVERS_FILE = paths.config_path("scp_servers.json")
+    PERSIST = "15m"
+    _OPENABLE = (".xyz", ".gjf", ".com", ".log", ".out", ".pdb", ".mol", ".txt")
+
+    def __init__(self, terminal: "TerminalDialog"):
+        super().__init__(terminal)
+        self.setWindowTitle("File Transfer — SSH / SCP")
+        self.setMinimumSize(900, 560)
+        self.setAcceptDrops(True)
+        self._term = terminal
+        self._ssh = shutil.which("ssh") or "ssh"
+        self._scp = shutil.which("scp") or "scp"
+        self._ctl = _ssh_control_dir()
+        self._host = ""          # the connected host, "" when not connected
+        self._cwd = ""           # the remote folder shown
+        self._entries: Dict[str, bool] = {}   # name -> is_dir, for the folder shown
+        self._masters: set = set()            # hosts whose master connection we started
+        self._proc: Optional[QProcess] = None # the one ssh/scp command running
+        self._login_timer = QTimer(self)
+        self._login_timer.setInterval(1500)
+        self._login_timer.timeout.connect(self._poll_login)
+        self._login_deadline = 0.0
+        self._login_host = ""
+
+        root = QVBoxLayout(self)
+
+        # ── Connection ──
+        conn = QHBoxLayout()
+        conn.addWidget(QLabel("Server:"))
+        self._server = QComboBox(self)
+        self._server.setEditable(True)
+        self._server.setMinimumWidth(280)
+        self._server.lineEdit().setPlaceholderText("user@host  (or a Host alias from ~/.ssh/config)")
+        self._server.lineEdit().returnPressed.connect(self._connect)
+        self._server.activated.connect(lambda _i: self._on_server_picked())
+        conn.addWidget(self._server, 1)
+        self._connect_btn = QPushButton("Connect", self)
+        self._connect_btn.clicked.connect(self._connect_or_disconnect)
+        conn.addWidget(self._connect_btn)
+        self._login_btn = QPushButton("Log in via Terminal", self)
+        self._login_btn.setToolTip(
+            "Open the connection in the Terminal, where you can type a password or 2FA code.\n"
+            "Browsing and transfers then reuse it without asking again.")
+        self._login_btn.clicked.connect(self._login_in_terminal)
+        self._login_btn.setVisible(False)
+        conn.addWidget(self._login_btn)
+        self._forget_btn = QPushButton("Forget", self)
+        self._forget_btn.setToolTip("Remove this server from the remembered list")
+        self._forget_btn.clicked.connect(self._forget_server)
+        conn.addWidget(self._forget_btn)
+        root.addLayout(conn)
+
+        self._conn_status = QLabel("Not connected", self)
+        self._conn_status.setWordWrap(True)
+        root.addWidget(self._conn_status)
+
+        # ── Local | arrows | Remote ──
+        body = QHBoxLayout()
+        root.addLayout(body, 1)
+
+        # Local side
+        local = QGroupBox("This computer", self)
+        lv = QVBoxLayout(local)
+        self._src_group = QButtonGroup(self)
+        self._src_input = QRadioButton("Current input", local)
+        self._src_files = QRadioButton("Files:", local)
+        self._src_group.addButton(self._src_input)
+        self._src_group.addButton(self._src_files)
+
+        row = QHBoxLayout()
+        row.addWidget(self._src_input)
+        self._input_kind = QComboBox(local)
+        self._input_kind.addItem("G16")
+        self._input_kind.setToolTip("Input type to generate from the current molecule")
+        row.addWidget(self._input_kind)
+        row.addStretch()
+        lv.addLayout(row)
+
+        lv.addWidget(self._src_files)
+        self._files = QListWidget(local)
+        self._files.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self._files.setToolTip("Files to upload — add with Browse… or drop them on this window")
+        lv.addWidget(self._files, 1)
+        frow = QHBoxLayout()
+        b = QPushButton("Browse…", local)
+        b.clicked.connect(self._browse_local)
+        frow.addWidget(b)
+        self._add_current_btn = QPushButton("Add current file", local)
+        self._add_current_btn.clicked.connect(self._add_current_file)
+        frow.addWidget(self._add_current_btn)
+        b = QPushButton("Remove", local)
+        b.clicked.connect(self._remove_local)
+        frow.addWidget(b)
+        frow.addStretch()
+        lv.addLayout(frow)
+
+        nrow = QHBoxLayout()
+        nrow.addWidget(QLabel("Name on server:"))
+        self._as_edit = QLineEdit(local)
+        self._as_edit.setPlaceholderText("same as local (optional)")
+        nrow.addWidget(self._as_edit, 1)
+        lv.addLayout(nrow)
+
+        lv.addSpacing(8)
+        drow = QHBoxLayout()
+        drow.addWidget(QLabel("Download to:"))
+        self._dl_dir = QLineEdit(local)
+        drow.addWidget(self._dl_dir, 1)
+        b = QPushButton("…", local)
+        b.setFixedWidth(32)
+        b.clicked.connect(self._browse_download_dir)
+        drow.addWidget(b)
+        lv.addLayout(drow)
+        self._open_after = QCheckBox("Open in MolVector after download", local)
+        self._open_after.setVisible(terminal._on_open is not None)
+        lv.addWidget(self._open_after)
+        body.addWidget(local, 4)
+
+        # Arrows
+        mid = QVBoxLayout()
+        mid.addStretch()
+        self._up_btn = QPushButton("Upload  →", self)
+        self._up_btn.setToolTip("Copy to the remote folder shown")
+        self._up_btn.clicked.connect(self._upload)
+        mid.addWidget(self._up_btn)
+        self._down_btn = QPushButton("←  Download", self)
+        self._down_btn.setToolTip("Copy the selected remote files/folders to “Download to”")
+        self._down_btn.clicked.connect(self._download)
+        mid.addWidget(self._down_btn)
+        mid.addStretch()
+        body.addLayout(mid)
+
+        # Remote side
+        remote = QGroupBox("Server", self)
+        rv = QVBoxLayout(remote)
+        nav = QHBoxLayout()
+        st = self.style()
+
+        def tool(pixmap, tip, slot):
+            t = QToolButton(remote)
+            t.setIcon(st.standardIcon(pixmap))
+            t.setToolTip(tip)
+            t.clicked.connect(slot)
+            nav.addWidget(t)
+            return t
+
+        self._nav_buttons = [
+            tool(QStyle.StandardPixmap.SP_FileDialogToParent, "Parent folder", self._go_up),
+            tool(QStyle.StandardPixmap.SP_DirHomeIcon, "Home folder", lambda: self._list("~")),
+            tool(QStyle.StandardPixmap.SP_BrowserReload, "Refresh", lambda: self._list(self._cwd)),
+            tool(QStyle.StandardPixmap.SP_FileDialogNewFolder, "New folder", self._mkdir),
+        ]
+        self._path_edit = QLineEdit(remote)
+        self._path_edit.setPlaceholderText("/path/on/server")
+        self._path_edit.returnPressed.connect(lambda: self._list(self._path_edit.text().strip()))
+        self._path_edit.textChanged.connect(lambda _t: self._update_buttons())
+        nav.addWidget(self._path_edit, 1)
+        rv.addLayout(nav)
+        self._remote = QListWidget(remote)
+        self._remote.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self._remote.itemDoubleClicked.connect(self._on_remote_double_click)
+        self._remote.itemSelectionChanged.connect(self._update_buttons)
+        rv.addWidget(self._remote, 1)
+        self._hidden_cb = QCheckBox("Show hidden files", remote)
+        self._hidden_cb.toggled.connect(lambda _c: self._fill_remote())
+        rv.addWidget(self._hidden_cb)
+        body.addWidget(remote, 5)
+
+        # ── Status ──
+        bottom = QHBoxLayout()
+        self._busy = QProgressBar(self)
+        self._busy.setRange(0, 0)
+        self._busy.setMaximumWidth(120)
+        self._busy.setVisible(False)
+        bottom.addWidget(self._busy)
+        self._status = QLabel("", self)
+        self._status.setWordWrap(True)
+        bottom.addWidget(self._status, 1)
+        self._cancel_btn = QPushButton("Cancel", self)
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(self._cancel)
+        bottom.addWidget(self._cancel_btn)
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.close)
+        bottom.addWidget(close)
+        root.addLayout(bottom)
+
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+
+        # ── Initial state ──
+        self._servers = self._load_servers()
+        for host, _path in self._servers:
+            self._server.addItem(host)
+        if self._servers:
+            self._server.setCurrentText(self._servers[0][0])
+            self._path_edit.setText(self._servers[0][1])
+        self._dl_dir.setText(terminal._workdir or os.path.expanduser("~"))
+        has_mol = terminal.molecule() is not None
+        self._src_input.setEnabled(has_mol)
+        (self._src_input if has_mol else self._src_files).setChecked(True)
+        if has_mol:
+            self._as_edit.setText(f"{get_safe_filename(terminal.molecule().name, 'input')}.com")
+        self._src_group.buttonToggled.connect(lambda *_: self._on_source_changed())
+        self._add_current_btn.setEnabled(bool(terminal.current_file()))
+        self._update_buttons()
+
+    # ── Remembered servers ───────────────────────────────────────────────
+
+    @classmethod
+    def _load_servers(cls) -> List[Tuple[str, str]]:
+        """Remembered (host, last folder), most recent first. Reads the old
+        "user@host:/path/" strings too (stored oldest first)."""
+        data = paths.read_json(cls.SERVERS_FILE, {})
+        raw = data.get("servers", []) if isinstance(data, dict) else []
+        out: List[Tuple[str, str]] = []
+        for s in reversed(raw):
+            if not isinstance(s, str) or not s.strip():
+                continue
+            host, _, path = s.partition(":")
+            path = path.rstrip("/") or ("/" if path.startswith("/") else "")
+            if host and host not in [h for h, _ in out]:
+                out.append((host, path))
+        return out
+
+    def _save_servers(self):
+        paths.write_json(self.SERVERS_FILE,
+                         {"servers": [f"{h}:{p}" for h, p in reversed(self._servers)]})
+
+    def _remember(self, host: str, path: str):
+        self._servers = [(host, path)] + [(h, p) for h, p in self._servers if h != host]
+        self._save_servers()
+        if self._server.findText(host) < 0:
+            self._server.insertItem(0, host)
+
+    def _forget_server(self):
+        host = self._host_text()
+        if not host:
+            return
+        self._servers = [(h, p) for h, p in self._servers if h != host]
+        self._save_servers()
+        i = self._server.findText(host)
+        if i >= 0:
+            self._server.removeItem(i)
+        self._set_status(f"Forgot {host}.")
+
+    def _on_server_picked(self):
+        host = self._host_text()
+        for h, p in self._servers:
+            if h == host:
+                self._path_edit.setText(p)
+                break
+
+    def _host_text(self) -> str:
+        """The server field, accepting a pasted "user@host:/path" too."""
+        text = self._server.currentText().strip()
+        if ":" in text and not text.startswith("["):
+            host, _, path = text.partition(":")
+            if path:
+                self._path_edit.setText(path)
+            self._server.setCurrentText(host)
+            text = host
+        return text
+
+    # ── SSH plumbing ─────────────────────────────────────────────────────
+
+    def _opts(self, master: bool = False, batch: bool = True) -> List[str]:
+        o = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"]
+        if batch:
+            o += ["-o", "BatchMode=yes"]
+        if self._ctl:
+            o += ["-o", f"ControlPath={self._ctl}/%C"]
+            o += (["-o", "ControlMaster=yes", "-o", f"ControlPersist={self.PERSIST}"]
+                  if master else ["-o", "ControlMaster=no"])
+        return o
+
+    def _run(self, program: str, args: List[str], done, busy_text: str = "", log: bool = False):
+        """Run one ssh/scp command; call done(exit_code, stdout, stderr)."""
+        if self._proc is not None:
+            return
+        proc = QProcess(self)
+        proc.setStandardInputFile(QProcess.nullDevice())
+        self._proc = proc
+        self._set_busy(True, busy_text)
+        if log:
+            self._term.log("$ " + " ".join(shlex.quote(a) for a in [os.path.basename(program)] + args) + "\n")
+
+        def finished(code, _status=None):
+            if self._proc is not proc or sip.isdeleted(self) or sip.isdeleted(proc):
+                return
+            self._proc = None
+            out = proc.readAllStandardOutput().data().decode("utf-8", "replace")
+            err = proc.readAllStandardError().data().decode("utf-8", "replace")
+            if log:
+                if out.strip() or err.strip():
+                    self._term.log(out + err if (out + err).endswith("\n") else out + err + "\n")
+            self._set_busy(False)
+            proc.deleteLater()
+            done(code if _status != QProcess.ExitStatus.CrashExit else -1, out, err)
+
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                finished(-1)
+                self._set_status(f"Could not run {os.path.basename(program)} — is OpenSSH installed?", error=True)
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(failed)
+        proc.start(program, args)
+
+    def _ssh_run(self, host: str, script: str, done, busy_text: str = ""):
+        # ssh hands the command line to the login shell, which may be csh:
+        # run the script under sh so its syntax is known.
+        self._run(self._ssh, self._opts() + [host, f"sh -c {shlex.quote(script)}"], done, busy_text)
+
+    def _cancel(self):
+        if self._proc is not None:
+            self._proc.kill()
+        if self._login_timer.isActive():
+            self._stop_login("Login cancelled.")
+
+    @staticmethod
+    def _first_error(err: str) -> str:
+        lines = [l.strip() for l in err.splitlines() if l.strip() and not l.startswith("Warning: Permanently added")]
+        return lines[-1] if lines else "unknown error"
+
+    # ── Connecting ───────────────────────────────────────────────────────
+
+    def _connect_or_disconnect(self):
+        if self._host:
+            self._disconnect()
+        else:
+            self._connect()
+
+    def _connect(self):
+        host = self._host_text()
+        if not host or self._proc is not None:
+            return
+        self._login_btn.setVisible(False)
+        if not self._ctl:
+            # No connection sharing: check that a key login works.
+            self._run(self._ssh, self._opts() + [host, "true"],
+                      lambda c, o, e: self._after_connect(host, c, e), f"Connecting to {host}…")
+            return
+
+        def after_check(code, _o, _e):
+            if code == 0:
+                self._on_connected(host)
+                return
+            # Start a master connection; with BatchMode it only succeeds
+            # for key / agent logins, otherwise offer the Terminal login.
+            self._run(self._ssh, ["-f", "-N"] + self._opts(master=True) + [host],
+                      lambda c, o, e: self._after_connect(host, c, e), f"Connecting to {host}…")
+
+        self._run(self._ssh, ["-O", "check"] + self._opts() + [host], after_check, f"Connecting to {host}…")
+
+    def _after_connect(self, host: str, code: int, err: str):
+        if code == 0:
+            if self._ctl:
+                self._masters.add(host)
+            self._on_connected(host)
+            return
+        msg = self._first_error(err)
+        needs_prompt = any(k in err for k in (
+            "Permission denied", "passphrase", "Host key verification", "keyboard-interactive",
+            "Authentication", "authenticity of host"))
+        if self._ctl and needs_prompt:
+            self._conn_status.setText(
+                f"This server needs a password, 2FA code or host-key confirmation ({msg}).\n"
+                "Use “Log in via Terminal” to answer there once; browsing and transfers then reuse that login.")
+            self._login_btn.setVisible(True)
+        elif self._ctl:
+            self._conn_status.setText(f"Could not connect: {msg}")
+            self._login_btn.setVisible(True)
+        else:
+            self._conn_status.setText(
+                f"Could not connect: {msg}\nBrowsing needs an SSH key login on this system "
+                "(ssh-keygen, then add the public key to ~/.ssh/authorized_keys on the server). "
+                "Uploads typed into the folder field still run in the Terminal.")
+        self._set_status("")
+
+    def _login_in_terminal(self):
+        host = self._host_text()
+        if not host or not self._ctl:
+            return
+        if not self._term.is_running():
+            self._set_status("The Terminal is not running.", error=True)
+            return
+        cmd = " ".join(["ssh", "-f", "-N"] + [shlex.quote(a) for a in self._opts(master=True, batch=False)]
+                       + [shlex.quote(host)])
+        self._term.send_command(cmd)
+        self._term.set_secret_input(True)
+        self._term.raise_()
+        self._term.activateWindow()
+        self._term.focus_input()
+        self._login_host = host
+        self._login_deadline = time.monotonic() + 180
+        self._login_timer.start()
+        self._login_btn.setVisible(False)
+        self._conn_status.setText(f"Type your password for {host} in the Terminal (input is hidden)…")
+        self._cancel_btn.setVisible(True)
+
+    def _poll_login(self):
+        if self._proc is not None:
+            return
+        if time.monotonic() > self._login_deadline:
+            self._stop_login("Timed out waiting for the Terminal login.")
+            self._login_btn.setVisible(True)
+            return
+        host = self._login_host
+
+        def checked(code, _o, _e):
+            if code == 0 and self._login_timer.isActive():
+                self._stop_login("")
+                self._masters.add(host)
+                self._on_connected(host)
+
+        # Quiet check: no busy bar flicker every 1.5 s.
+        self._run(self._ssh, ["-O", "check"] + self._opts() + [host], checked)
+        self._busy.setVisible(False)
+
+    def _stop_login(self, message: str):
+        self._login_timer.stop()
+        self._term.set_secret_input(False)
+        self._cancel_btn.setVisible(self._proc is not None)
+        if message:
+            self._conn_status.setText(message)
+
+    def _on_connected(self, host: str):
+        self._host = host
+        self._server.setEnabled(False)
+        self._connect_btn.setText("Disconnect")
+        self._login_btn.setVisible(False)
+        self._conn_status.setText(f"Connected to {host}")
+        start = self._path_edit.text().strip()
+        if not start:
+            start = next((p for h, p in self._servers if h == host), "") or "~"
+        self._list(start, fallback_home=True)
+
+    def _disconnect(self):
+        host = self._host
+        if host and host in self._masters and self._ctl:
+            QProcess.startDetached(self._ssh, ["-O", "exit"] + self._opts() + [host])
+            self._masters.discard(host)
+        self._host = ""
+        self._entries = {}
+        self._remote.clear()
+        self._server.setEnabled(True)
+        self._connect_btn.setText("Connect")
+        self._conn_status.setText("Not connected")
+        self._update_buttons()
+
+    # ── Remote browsing ──────────────────────────────────────────────────
+
+    def _list(self, path: str, fallback_home: bool = False):
+        if not self._host:
+            return
+        script = f"{_remote_cd(path)} && pwd && LC_ALL=C ls -1Ap"
+        prev_status = self._status.text()   # e.g. "Uploaded …", kept after the refresh
+
+        def done(code, out, err):
+            if code != 0:
+                if fallback_home and path not in ("", "~"):
+                    self._list("~")
+                    return
+                self._set_status(f"Cannot open {path}: {self._first_error(err)}", error=True)
+                self._path_edit.setText(self._cwd)
+                if code == 255:   # ssh itself failed: the connection is gone
+                    self._disconnect()
+                return
+            lines = out.splitlines()
+            self._cwd = lines[0] if lines else path
+            self._entries = {}
+            for name in lines[1:]:
+                if name in ("./", "../") or not name:
+                    continue
+                is_dir = name.endswith("/")
+                self._entries[name.rstrip("/") if is_dir else name] = is_dir
+            self._path_edit.setText(self._cwd)
+            self._fill_remote()
+            self._remember(self._host, self._cwd)
+            self._set_status(prev_status)
+
+        self._ssh_run(self._host, script, done, f"Listing {path or '~'}…")
+
+    def _fill_remote(self):
+        self._remote.clear()
+        show_hidden = self._hidden_cb.isChecked()
+        dir_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+        file_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+        names = sorted(self._entries, key=lambda n: (not self._entries[n], n.lower()))
+        for name in names:
+            if name.startswith(".") and not show_hidden:
+                continue
+            item = QListWidgetItem(dir_icon if self._entries[name] else file_icon, name)
+            item.setData(Qt.ItemDataRole.UserRole, self._entries[name])
+            self._remote.addItem(item)
+        self._update_buttons()
+
+    def _on_remote_double_click(self, item: QListWidgetItem):
+        if item.data(Qt.ItemDataRole.UserRole):
+            self._list(_remote_join(self._cwd, item.text()))
+        else:
+            self._download()
+
+    def _go_up(self):
+        if self._cwd and self._cwd != "/":
+            self._list(self._cwd.rstrip("/").rsplit("/", 1)[0] or "/")
+
+    def _mkdir(self):
+        if not self._host:
+            return
+        name, ok = QInputDialog.getText(self, "New Folder", f"New folder in {self._cwd}:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        target = _remote_join(self._cwd, name)
+
+        def done(code, _o, err):
+            if code != 0:
+                self._set_status(f"Could not create {name}: {self._first_error(err)}", error=True)
+            self._list(target if code == 0 else self._cwd)
+
+        self._ssh_run(self._host, f"mkdir -p -- {shlex.quote(target)}", done, f"Creating {name}…")
+
+    # ── Local side ───────────────────────────────────────────────────────
+
+    def _add_local(self, files: List[str]):
+        have = {self._files.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self._files.count())}
+        for f in files:
+            f = os.path.abspath(f)
+            if f in have or not os.path.exists(f):
+                continue
+            item = QListWidgetItem(os.path.basename(f) + ("/" if os.path.isdir(f) else ""))
+            item.setToolTip(f)
+            item.setData(Qt.ItemDataRole.UserRole, f)
+            self._files.addItem(item)
+        if files:
+            self._src_files.setChecked(True)
+        self._on_source_changed()
+
+    def _remove_local(self):
+        for item in self._files.selectedItems():
+            self._files.takeItem(self._files.row(item))
+        self._on_source_changed()
+
+    def _browse_local(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Files to Upload", self._term._workdir or "")
+        self._add_local(files)
+
+    def _add_current_file(self):
+        f = self._term.current_file()
+        if f:
+            self._add_local([f])
+
+    def _browse_download_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Download To", self._dl_dir.text())
+        if d:
+            self._dl_dir.setText(d)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self._add_local([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
+
+    def _on_source_changed(self):
+        # "Name on server" renames a single upload only.
+        single = self._src_input.isChecked() or self._files.count() == 1
+        self._as_edit.setEnabled(single)
+        mol = self._term.molecule()
+        default = f"{get_safe_filename(mol.name, 'input')}.com" if mol is not None else ""
+        if self._src_input.isChecked() and not self._as_edit.text().strip():
+            self._as_edit.setText(default)
+        elif self._src_files.isChecked() and default and self._as_edit.text() == default:
+            self._as_edit.clear()
+        self._update_buttons()
+
+    def _upload_sources(self) -> Tuple[List[str], Optional[str]]:
+        """(local paths, temp file to delete afterwards)."""
+        if self._src_input.isChecked():
+            mol = self._term.molecule()
+            if mol is None:
+                return [], None
+            saved = G16InputDialog._saved_state
+            if saved.get("preview") and saved.get("geometry") == _geometry_key(mol):
+                content = saved["preview"]
+            else:
+                content = save_gaussian_input(mol)
+            tmp = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n", suffix=".com",
+                prefix="molvector_input_", delete=False, dir=tempfile.gettempdir())
+            tmp.write(content)
+            tmp.close()
+            return [tmp.name], tmp.name
+        return [self._files.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self._files.count())], None
+
+    # ── Transfers ────────────────────────────────────────────────────────
+
+    def _upload(self):
+        srcs, tmp = self._upload_sources()
+        if not srcs:
+            return
+        name = self._as_edit.text().strip() if self._as_edit.isEnabled() else ""
+        if self._src_input.isChecked() and not name:
+            name = f"{get_safe_filename(self._term.molecule().name, 'input')}.com"
+        targets = [name] if name else [os.path.basename(s.rstrip(os.sep)) for s in srcs]
+        recursive = any(os.path.isdir(s) for s in srcs)
+
+        if not self._host:
+            # Not browsing (e.g. password login on Windows): run scp in the Terminal.
+            host = self._host_text()
+            folder = self._path_edit.text().strip()
+            if not host or not folder:
+                self._set_status("Enter a server and a folder first.", error=True)
+                if tmp:
+                    os.unlink(tmp)
+                return
+            dst = _remote_join(folder, name) if name else folder.rstrip("/") + "/"
+            self._remember(host, folder)
+            self._upload_in_terminal(srcs, f"{host}:{dst}", tmp, recursive)
+            return
+
+        clash = [t for t in targets if t in self._entries]
+        if clash and QMessageBox.question(
+                self, "Replace?", f"{', '.join(clash)} already exist{'s' if len(clash) == 1 else ''} in "
+                f"{self._cwd}. Replace?") != QMessageBox.StandardButton.Yes:
+            if tmp:
+                os.unlink(tmp)
+            return
+        dst = _remote_join(self._cwd, name) if name else self._cwd.rstrip("/") + "/"
+        args = self._opts() + (["-r"] if recursive else []) + srcs + [f"{self._host}:{dst}"]
+
+        def done(code, _o, err):
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if code == 0:
+                self._set_status(f"Uploaded {', '.join(targets)} to {self._cwd}")
+                self._list(self._cwd)
+            else:
+                self._set_status(f"Upload failed: {self._first_error(err)}", error=True)
+
+        self._run(self._scp, args, done, f"Uploading {', '.join(targets)}…", log=True)
+
+    def _upload_in_terminal(self, srcs: List[str], dst: str, tmp: Optional[str], recursive: bool):
+        flag = "-r " if recursive else ""
+        if platform.system() == "Windows":
+            cmd = f'scp {flag}' + " ".join(f'"{s}"' for s in srcs) + f' "{dst}"'
+            if tmp:
+                cmd += f' && del /q "{tmp}"'
+        else:
+            cmd = f"scp {flag}" + " ".join(shlex.quote(s) for s in srcs) + f" {shlex.quote(dst)}"
+            if tmp:
+                cmd += f" && rm -f {shlex.quote(tmp)}"
+        self._term.send_command(cmd)
+        self._set_status("Upload sent to the Terminal.")
+
+    def _download(self):
+        items = self._remote.selectedItems()
+        if not self._host or not items:
+            return
+        dest = os.path.expanduser(self._dl_dir.text().strip()) or os.path.expanduser("~")
+        if not os.path.isdir(dest):
+            self._set_status(f"“{dest}” is not a folder.", error=True)
+            return
+        names = [i.text() for i in items]
+        recursive = any(i.data(Qt.ItemDataRole.UserRole) for i in items)
+        clash = [n for n in names if os.path.exists(os.path.join(dest, n))]
+        if clash and QMessageBox.question(
+                self, "Replace?", f"{', '.join(clash)} already exist{'s' if len(clash) == 1 else ''} in "
+                f"{dest}. Replace?") != QMessageBox.StandardButton.Yes:
+            return
+        args = (self._opts() + (["-r"] if recursive else [])
+                + [f"{self._host}:{_remote_join(self._cwd, n)}" for n in names] + [dest])
+
+        def done(code, _o, err):
+            if code != 0:
+                self._set_status(f"Download failed: {self._first_error(err)}", error=True)
+                return
+            self._set_status(f"Downloaded {', '.join(names)} to {dest}")
+            if (self._open_after.isChecked() and len(names) == 1 and not recursive
+                    and names[0].lower().endswith(self._OPENABLE) and self._term._on_open):
+                self._term._on_open(os.path.join(dest, names[0]))
+
+        self._run(self._scp, args, done, f"Downloading {', '.join(names)}…", log=True)
+
+    # ── State ────────────────────────────────────────────────────────────
+
+    def _set_busy(self, busy: bool, text: str = ""):
+        self._busy.setVisible(busy)
+        self._cancel_btn.setVisible(busy or self._login_timer.isActive())
+        if busy and text:
+            self._set_status(text)
+        for w in self._nav_buttons + [self._connect_btn, self._path_edit]:
+            w.setEnabled(not busy)
+        self._update_buttons()
+
+    def _set_status(self, text: str, error: bool = False):
+        self._status.setText(text)
+        self._status.setStyleSheet("color: #d9534f;" if error else "")
+
+    def _update_buttons(self):
+        idle = self._proc is None
+        has_src = self._src_input.isChecked() or self._files.count() > 0
+        can_target = bool(self._host) or bool(self._path_edit.text().strip())
+        self._up_btn.setEnabled(idle and has_src and can_target)
+        self._down_btn.setEnabled(idle and bool(self._host) and bool(self._remote.selectedItems()))
+
+    def shutdown(self):
+        """Stop what's running and close the connections this dialog opened."""
+        self._login_timer.stop()
+        if self._proc is not None:
+            self._proc.kill()
+            self._proc = None
+        if self._ctl:
+            for host in self._masters:
+                QProcess.startDetached(self._ssh, ["-O", "exit"] + self._opts() + [host])
+        self._masters.clear()
+
+    def closeEvent(self, event):
+        if self._login_timer.isActive():
+            self._stop_login("")
+        if self._proc is not None:
+            self._proc.kill()
+        # Keep the connection open: reopening the dialog reuses it until the
+        # Terminal closes (or ControlPersist expires).
+        super().closeEvent(event)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # TERMINAL DIALOG
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TerminalDialog(QDialog):
-    SCP_SERVERS_FILE = paths.config_path("scp_servers.json")
-
-    def __init__(self, workdir: str = "", current_file: str = "", mol=None, parent=None):
+    def __init__(self, workdir: str = "", current_file="", mol=None, on_open=None, parent=None):
+        """*current_file* and *mol* may be callables, read when used, so the
+        transfer dialog sees the molecule shown now; *on_open(path)* opens a
+        downloaded file in the main window."""
         super().__init__(parent)
         self.setWindowTitle("Terminal")
         self.setMinimumSize(600, 350)
@@ -2583,15 +3360,18 @@ class TerminalDialog(QDialog):
         self._workdir = workdir
         self._current_file = current_file
         self._mol = mol
+        self._on_open = on_open
         self._process = None
+        self._transfer: Optional[ScpTransferDialog] = None
 
         layout = QVBoxLayout(self)
         layout.setSpacing(4)
 
         self._toolbar = QHBoxLayout()
-        self._macro_btn = QPushButton("SCP…", self)
-        self._macro_btn.setToolTip("Copy file to server via SCP")
-        self._macro_btn.clicked.connect(self._run_macro)
+        self._macro_btn = QPushButton("Transfer Files…", self)
+        self._macro_btn.setToolTip("Connect to a server, browse its folders and copy files\n"
+                                   "(the current input or local files) with SCP")
+        self._macro_btn.clicked.connect(self._open_transfer)
         self._toolbar.addWidget(self._macro_btn)
         self._toolbar.addStretch()
         layout.addLayout(self._toolbar)
@@ -2686,146 +3466,47 @@ class TerminalDialog(QDialog):
             return
         self._process.write((cmd + "\n").encode("utf-8"))
 
-    @staticmethod
-    def _load_scp_servers():
-        data = paths.read_json(TerminalDialog.SCP_SERVERS_FILE, {})
-        servers = data.get("servers", []) if isinstance(data, dict) else []
-        cleaned = []
-        for s in servers:
-            if ":" in s:
-                host, path = s.split(":", 1)
-                base = os.path.basename(path.rstrip("/"))
-                if "." in base:
-                    path = os.path.dirname(path)
-                    s = f"{host}:{path}"
-            if s not in cleaned:
-                cleaned.append(s)
-        return cleaned
+    # ── Used by the transfer dialog ──────────────────────────────────────
 
-    @staticmethod
-    def _save_scp_server(destination: str):
-        servers = TerminalDialog._load_scp_servers()
-        if destination not in servers:
-            servers.append(destination)
-        paths.write_json(TerminalDialog.SCP_SERVERS_FILE, {"servers": servers})
+    def molecule(self):
+        return self._mol() if callable(self._mol) else self._mol
 
-    def _run_macro(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("SCP — Copy to Server")
-        dlg.setMinimumWidth(750)
-        form = QFormLayout(dlg)
+    def current_file(self) -> str:
+        return (self._current_file() if callable(self._current_file) else self._current_file) or ""
 
-        file_row = QHBoxLayout()
-        file_edit = QLineEdit(dlg)
-        file_edit.setPlaceholderText("/path/to/local/file")
-        file_edit.setMinimumWidth(400)
-        file_row.addWidget(file_edit, 1)
-        form.addRow("File:", file_row)
+    def is_running(self) -> bool:
+        return self._process is not None and self._process.state() == QProcess.ProcessState.Running
 
-        use_row = QHBoxLayout()
-        use_input_cb = QCheckBox("Use current input", dlg)
-        use_input_cb.setEnabled(self._mol is not None)
-        use_input_cb.setChecked(True)
-        use_row.addWidget(use_input_cb)
-        use_row.addSpacing(10)
-        input_combo = QComboBox(dlg)
-        input_combo.addItem("G16")
-        input_combo.setToolTip("Input type to generate")
-        input_combo.setMinimumContentsLength(8)
-        input_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        use_row.addWidget(input_combo)
-        form.addRow("", use_row)
-
-        as_edit = QLineEdit(dlg)
-        as_edit.setPlaceholderText("filename on server (optional)")
-        as_edit.setMinimumWidth(400)
-        form.addRow("As:", as_edit)
-
-        def _on_use_input_toggled(checked: bool):
-            if checked and self._mol is not None and not as_edit.text().strip():
-                safe = get_safe_filename(self._mol.name, "input")
-                as_edit.setText(f"{safe}.com")
-
-        use_input_cb.toggled.connect(_on_use_input_toggled)
-        if use_input_cb.isChecked() and self._mol is not None:
-            _on_use_input_toggled(True)
-
-        servers = self._load_scp_servers()
-        dest_edit = QLineEdit(dlg)
-        dest_edit.setPlaceholderText("user@server:/path/on/server")
-        dest_edit.setMinimumWidth(400)
-        if servers:
-            dest_edit.setText(servers[-1])
-        form.addRow("Server path:", dest_edit)
-
-        remember_cb = QCheckBox("Remember server", dlg)
-        form.addRow("", remember_cb)
-
-        btn_row = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dlg)
-        btn_row.accepted.connect(dlg.accept)
-        btn_row.rejected.connect(dlg.reject)
-        form.addRow(btn_row)
-
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        src = file_edit.text().strip()
-        dst = dest_edit.text().strip()
-        if not dst:
-            return
-
-        created_tmp = False
-        if use_input_cb.isChecked() and self._mol is not None:
-            kind = input_combo.currentText()
-            if kind == "G16":
-                saved = G16InputDialog._saved_state
-                if saved.get("preview") and saved.get("geometry") == _geometry_key(self._mol):
-                    content = saved["preview"]
-                else:
-                    content = save_gaussian_input(self._mol)
-                suffix = ".com"
-            else:
-                content = None
-            if content is not None:
-                tmp = tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", newline="\n",
-                    suffix=suffix, prefix="molvector_input_",
-                    delete=False, dir=tempfile.gettempdir(),
-                )
-                tmp.write(content)
-                tmp.close()
-                src = tmp.name
-                created_tmp = True
-
-        if not src:
-            return
-
-        remote_name = as_edit.text().strip()
-        if remote_name:
-            sep = "" if dst.endswith("/") else "/"
-            dst = f"{dst}{sep}{remote_name}"
-
-        if remember_cb.isChecked() and dst:
-            save_dst = dest_edit.text().strip()
-            if not save_dst.endswith("/"):
-                save_dst += "/"
-            self._save_scp_server(save_dst)
-
-        if platform.system() == "Windows":
-            # cmd.exe: double quotes, del instead of rm (scp ships with Windows 10+).
-            cmd = f'scp "{src}" "{dst}"'
-            if created_tmp:
-                cmd += f' && del /q "{src}"'
-            cmd += "\r\n"
-        else:
-            cmd = f"scp {shlex.quote(src)} {shlex.quote(dst)}"
-            if created_tmp:
-                cmd += f" && rm -f {shlex.quote(src)}"
-            cmd += "\n"
+    def log(self, text: str):
         self._output.moveCursor(QTextCursor.MoveOperation.End)
-        self._output.insertPlainText(f"$ {cmd}")
-        if self._process and self._process.state() == QProcess.ProcessState.Running:
-            self._process.write(cmd.encode("utf-8"))
+        self._output.insertPlainText(text)
+        self._output.moveCursor(QTextCursor.MoveOperation.End)
+
+    def send_command(self, cmd: str):
+        """Run *cmd* in the shell as if typed."""
+        if not self.is_running():
+            self.log("[Process not running]\n")
+            return
+        if platform.system() == "Windows":
+            self.log(f"$ {cmd}\n")   # cmd.exe /Q doesn't echo; bash's pty does
+            self._process.write((cmd + "\r\n").encode("utf-8"))
+        else:
+            self._process.write((cmd + "\n").encode("utf-8"))
+
+    def set_secret_input(self, secret: bool):
+        """Hide what is typed in the input line (an ssh password prompt)."""
+        self._input.setEchoMode(QLineEdit.EchoMode.Password if secret else QLineEdit.EchoMode.Normal)
+        self._input.setPlaceholderText("password (hidden)" if secret else "")
+
+    def focus_input(self):
+        self._input.setFocus()
+
+    def _open_transfer(self):
+        if self._transfer is None:
+            self._transfer = ScpTransferDialog(self)
+        self._transfer.show()
+        self._transfer.raise_()
+        self._transfer.activateWindow()
 
     def _on_process_finished(self):
         self._output.appendPlainText("\n[Process terminated]")
@@ -2836,6 +3517,9 @@ class TerminalDialog(QDialog):
         self._input.setEnabled(False)
 
     def closeEvent(self, event):
+        if self._transfer is not None:
+            self._transfer.shutdown()
+            self._transfer.close()
         if self._process is not None:
             if platform.system() == "Windows":
                 # terminate() posts WM_CLOSE, which console programs ignore:
@@ -7793,8 +8477,8 @@ class MainWindow(QMainWindow):
                 self._terminal_dialog = None
         workdir = os.path.dirname(os.path.abspath(self._current_path)) if self._current_path else ""
         self._terminal_dialog = TerminalDialog(
-            workdir=workdir, current_file=self._current_path,
-            mol=self._canvas.molecule, parent=self,
+            workdir=workdir, current_file=lambda: self._current_path,
+            mol=lambda: self._canvas.molecule, on_open=self._load_and_display, parent=self,
         )
         self._terminal_dialog.destroyed.connect(lambda: self._on_terminal_destroyed())
         self._show_tool_window(self._terminal_dialog)
