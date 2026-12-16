@@ -294,7 +294,8 @@ class Bond:
     j: int
     order: int = 1
     # 2D-drawn stereo bond: "wedge" (toward the viewer) or "hash" (away),
-    # narrow end at atom i; "plain" is drawn plain whatever the 3D geometry.
+    # narrow end at atom i; "wavy" (unknown stereochemistry) or "dashed";
+    # "plain" is drawn plain whatever the 3D geometry.
     # None lets the 2D layout perceive it from 3D.
     stereo: Optional[str] = None
 
@@ -786,7 +787,7 @@ def _parse_mol_v2000(text: str, name: str) -> Molecule:
             if order == 4:
                 order = 5  # aromatic -> our resonance bond type
             # Stereo: 1 wedge, 6 hash, narrow end at the first atom (as Bond.stereo)
-            stereo = {1: "wedge", 6: "hash"}.get(int(parts[3]) if len(parts) > 3 else 0)
+            stereo = {1: "wedge", 6: "hash", 4: "wavy"}.get(int(parts[3]) if len(parts) > 3 else 0)
             if i < len(atoms) and j < len(atoms) and i != j:
                 key = (min(i, j), max(i, j))
                 if key not in seen_bonds:
@@ -1795,7 +1796,8 @@ def save_mol(mol: "Molecule") -> str:
         )
     for b in mol.bonds:
         bo = 4 if b.order == 5 else b.order if b.order in (1, 2, 3) else 1  # 5: resonance -> aromatic
-        stereo = {"wedge": 1, "hash": 6}.get(b.stereo, 0)  # narrow end at b.i
+        # narrow end at b.i; 4 = "either" (wavy). V2000 has no dashed bond.
+        stereo = {"wedge": 1, "hash": 6, "wavy": 4}.get(b.stereo, 0)
         lines.append(f"{b.i+1:3d}{b.j+1:3d}{bo:3d}{stereo:3d}  0  0  0")
     # Formal charges: the atoms' own (Text tool, read from a Molfile).  A total
     # charge with no atom to carry it (e.g. read from Gaussian) goes on the

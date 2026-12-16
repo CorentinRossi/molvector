@@ -295,6 +295,8 @@ BOND_TYPES = [   # (kind, combo label, tooltip)
     ("triple", "Triple",   "Triple bond"),
     ("wedge",  "Forward",  "Forward bond (wedge, toward the viewer) — click a wedge again to flip it"),
     ("hash",   "Backward", "Backward bond (hash, away from the viewer) — click a hash again to flip it"),
+    ("dashed", "Dashed",   "Dashed bond — partial, hydrogen or coordination bond"),
+    ("wavy",   "Wavy",     "Wavy bond — unknown or mixed stereochemistry"),
     ("ring",   "Ring bond", "Ring bond — drag from a ring's center out over one of its bonds "
                             "(substituent at an undetermined ortho/meta/para position)"),
 ]
@@ -341,6 +343,23 @@ def _draw_bond_type(p: QPainter, kind: str, color: str, size: int):
             c = a + (b - a) * t
             w = 3.0 * t
             p.drawLine(c + QPointF(-w, -w), c + QPointF(w, w))
+    elif kind == "dashed":
+        dash = QPen(col, 1.8)
+        dash.setCapStyle(Qt.PenCapStyle.FlatCap)
+        dash.setDashPattern([1.6, 1.2])
+        p.setPen(dash)
+        p.drawLine(a, b)
+    elif kind == "wavy":
+        path = QPainterPath(a)
+        n = 6
+        d = (b - a) / n
+        perp = QPointF(-d.y(), d.x())
+        perp = perp / max(1e-6, (perp.x() ** 2 + perp.y() ** 2) ** 0.5) * 4.2
+        for k in range(n):
+            start = a + d * k
+            path.quadTo(start + d * 0.5 + (perp if k % 2 == 0 else -perp), start + d)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
     elif kind == "ring":
         import math as _m
         cx, cy, r = size * 0.42, size * 0.58, size * 0.3

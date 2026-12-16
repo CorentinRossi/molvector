@@ -1667,7 +1667,9 @@ def _draw_bond(dwg, group, ax, ay, bx, by, order: int, kind: str, apex_is_i: boo
         *centered*) the bond line plus a second one inset on its inside;
       * triple bond: three lines *gap* apart;
       * wedge / hash: the wide end is 1.5 gaps across (+ the line width),
-        and hash marks are HASH_SPACING gaps apart.
+        and hash marks are HASH_SPACING gaps apart;
+      * dashed: dashes about a gap long; wavy (unknown stereochemistry):
+        a wave half a gap high, its crests about a gap apart.
     *untrimmed* (i end, j end) runs an offset double bond's inner line all
     the way to that atom, so it joins the next bond's inner line in a
     cumulated chain (C=C=C).
@@ -1693,6 +1695,45 @@ def _draw_bond(dwg, group, ax, ay, bx, by, order: int, kind: str, apex_is_i: boo
         tj = 0.0 if ko_j is not None or untrimmed[1] else length * trim_frac
         line((ax + ux * ti + px * off, ay + uy * ti + py * off),
              (bx - ux * tj + px * off, by - uy * tj + py * off))
+
+    if kind in ("dashed", "wavy"):
+        seg = _clip_to_keepouts((ax, ay), (bx, by), ko_i, ko_j)
+        if seg is None:
+            return
+        (sx, sy), (ex, ey) = seg
+        slen = math.hypot(ex - sx, ey - sy)
+        if slen < 1e-3:
+            return
+        width = lw * 0.85
+        if kind == "dashed":
+            # Whole dashes at both ends, evenly spaced: n dashes and n-1 gaps.
+            dash, space = gap * 1.0, gap * 0.75
+            n = max(2, round((slen + space) / (dash + space)))
+            unit = slen / (n * dash + (n - 1) * space)
+            for k in range(n):
+                t0 = k * (dash + space) * unit / slen
+                t1 = t0 + dash * unit / slen
+                group.add(dwg.line(start=(sx + (ex - sx) * t0, sy + (ey - sy) * t0),
+                                   end=(sx + (ex - sx) * t1, sy + (ey - sy) * t1),
+                                   stroke=bond_color, stroke_width=width, stroke_linecap="butt"))
+            return
+        # Wavy: alternating quadratic half-waves (the control point at twice
+        # the amplitude puts each crest exactly *amp* off the axis).
+        amp = gap * 0.5
+        n = max(2, round(slen / (gap * 0.8)))
+        sux, suy = (ex - sx) / slen, (ey - sy) / slen
+        spx, spy = -suy, sux
+        step = slen / n
+        d = [f"M {sx:.2f},{sy:.2f}"]
+        for k in range(n):
+            mid = (k + 0.5) * step
+            end_t = (k + 1) * step
+            side = 2 * amp * (1 if k % 2 == 0 else -1)
+            cxp, cyp = sx + sux * mid + spx * side, sy + suy * mid + spy * side
+            d.append(f"Q {cxp:.2f},{cyp:.2f} {sx + sux * end_t:.2f},{sy + suy * end_t:.2f}")
+        group.add(dwg.path(d=" ".join(d), fill="none", stroke=bond_color, stroke_width=width,
+                           stroke_linecap="round", stroke_linejoin="round"))
+        return
 
     if kind in ("wedge", "hash"):
         if apex_is_i:
@@ -2322,7 +2363,7 @@ def _apply_drawn_stereo(mol: Molecule, bond_info: BondInfo) -> None:
     look over whatever the layout perceived."""
     for bi, b in enumerate(mol.bonds):
         stereo = getattr(b, "stereo", None)
-        if stereo in ("wedge", "hash"):
+        if stereo in ("wedge", "hash", "dashed", "wavy"):
             bond_info[bi] = {"kind": stereo, "apex": b.i, "order": 1}
         elif stereo == "plain" and bi in bond_info:
             bond_info[bi]["kind"] = "none"
@@ -2591,7 +2632,7 @@ class ChemCanvas(QSvgWidget):
         self._sel_press_shift = False
 
         # Build mode subtools: what kind of bond a drag draws / a bond click
-        # sets ("single" | "double" | "triple" | "wedge" | "hash" | "ring"),
+        # sets ("single" | "double" | "triple" | "wedge" | "hash" | "dashed" | "wavy" | "ring"),
         # and whether the cursor snaps to atoms, ring centers, bond midpoints
         # and ideal next-atom positions.
         self.bond_type = "single"
@@ -3148,13 +3189,14 @@ class ChemCanvas(QSvgWidget):
     def _new_bond_args(self) -> Tuple[int, Optional[str]]:
         """(order, stereo) of a bond drawn with the current bond type."""
         return {"double": (2, None), "triple": (3, None),
-                "wedge": (1, "wedge"), "hash": (1, "hash")}.get(self.bond_type, (1, None))
+                "wedge": (1, "wedge"), "hash": (1, "hash"),
+                "dashed": (1, "dashed"), "wavy": (1, "wavy")}.get(self.bond_type, (1, None))
 
     def _shown_bond_style(self, bi: int) -> str:
         """How bond *bi* is drawn now: "wedge", "hash" (stored, or perceived
-        from the 3D geometry) or "none"."""
+        from the 3D geometry), "dashed", "wavy" or "none"."""
         bond = self.molecule.bonds[bi]
-        if bond.stereo in ("wedge", "hash"):
+        if bond.stereo in ("wedge", "hash", "dashed", "wavy"):
             return bond.stereo
         if bond.stereo == "plain":
             return "none"
@@ -3168,7 +3210,8 @@ class ChemCanvas(QSvgWidget):
         Regular click on a wedge/hash makes it plain, Wedge/Hash on a plain
         or opposite bond make it that, Double/Triple set that order. The same
         style acts again: Regular cycles the order, Wedge/Hash flip their
-        direction. *apex* (a bond drawn from that atom) puts a wedge/hash's
+        direction. Dashed / Wavy make a single bond of that look (no
+        direction: clicking one with its own style changes nothing). *apex* (a bond drawn from that atom) puts a wedge/hash's
         narrow end there instead of flipping. Returns whether anything changed.
         """
         bond = self.molecule.bonds[bi]
@@ -3177,6 +3220,15 @@ class ChemCanvas(QSvgWidget):
             return False
         shown = self._shown_bond_style(bi)
         info = self._bond_info.setdefault(bi, {"kind": "none", "apex": bond.i, "order": bond.order})
+        if bt in ("dashed", "wavy"):
+            if shown == bt and bond.order == 1:
+                return False
+            bond.stereo = bt
+            bond.order = 1
+            info.update(kind=bt, apex=bond.i, order=1)
+            info.pop("inside", None)
+            _annotate_double_bond_insets(self.molecule, self._positions, self._bond_info)
+            return True
         if bt in ("wedge", "hash"):
             narrow = info.get("apex", bond.i) if bond.stereo is None else bond.i
             if apex is not None:
