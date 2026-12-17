@@ -52,7 +52,7 @@ packaging/macos/build_dmg.sh dist/Molvector-macOS-arm64.dmg
 On Linux, run `dist/Molvector/Molvector --selftest`, then
 `packaging/linux/build_appimage.sh dist/Molvector-Linux-x86_64.AppImage`.
 On Windows, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
-`iscc /DAppVersion=1.13.1 packaging\windows\molvector.iss`.
+`iscc /DAppVersion=1.13.2 packaging\windows\molvector.iss`.
 
 ## Code signing
 
