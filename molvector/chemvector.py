@@ -1295,6 +1295,30 @@ def parse_label_text(text: str) -> Optional[Tuple[str, Optional[int], int]]:
     return None
 
 
+def split_stereo_star(text: str) -> Tuple[str, bool]:
+    """A typed label without its stereocenter mark, and whether it had one:
+    "C*" -> ("C", True). The "*" may go anywhere, or as a superscript ("C^*")."""
+    rest = re.sub(r"\^\s*\{\s*\*\s*\}|\^\s*\*|\*", "", text)
+    return rest.strip(), rest != text
+
+
+def charge_notation_hint(text: str) -> Optional[str]:
+    """The label meant by *text* when it writes a charge without "^"
+    ("C+" -> "C^+", "NH4+" -> "NH4^+", "Fe3+" -> "Fe^3+"), or None."""
+    t = text.strip()
+    if "^" in t or parse_label_text(t) is not None:
+        return None
+    m = re.search(r"\d*[+\-\u2212]+\d*$", t)
+    if not m:
+        return None
+    # Shortest charge first: "NH4+" is NH4 with +, not NH with 4+
+    for k in range(len(t) - 1, m.start() - 1, -1):
+        cand = t[:k] + "^" + t[k:]
+        if t[:k] and re.fullmatch(r"\d*[+\-\u2212]+\d*", t[k:]) and parse_label_text(cand) is not None:
+            return cand
+    return None
+
+
 def label_tex(elem: str, n_h: int, charge: int) -> str:
     """The label in the Text tool's notation: "CH_3", "NH_4^+", "O^{2-}"."""
     text = elem + ("H" + (f"_{n_h}" if n_h > 1 else "") if n_h else "")
@@ -2534,7 +2558,7 @@ class _TextEditor(QFrame):
 
     def _cpk_color(self) -> Optional[str]:
         """Default color of the element typed so far, if it reads as one."""
-        parsed = parse_label_text(self.edit.text())
+        parsed = parse_label_text(split_stereo_star(self.edit.text())[0])
         return self._default_color(parsed[0]) if parsed else None
 
     def _use_cpk(self):
@@ -2618,6 +2642,7 @@ class ChemCanvas(QSvgWidget):
     zoomChanged = pyqtSignal(float)     # zoom multiplier changed here (linked with the 3D view's)
     viewChanged = pyqtSignal(object)    # new 3D camera rotation (3x3) after the user turned the depiction here
     requestHistorySave = pyqtSignal()   # emitted BEFORE a change, for undo
+    notify = pyqtSignal(str, str)       # (message, "info" | "warning") for the window's notification
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3917,9 +3942,19 @@ class ChemCanvas(QSvgWidget):
                 self.moleculeChanged.emit()
                 self.request_render()
             return True
+        # A "*" anywhere marks the atom as a stereocenter (Atom.stereo_mark);
+        # "*" alone keeps the atom (or the new atom's element) as it is.
+        text, star = split_stereo_star(text)
+        if not text:
+            text = self._atom_label_text(idx, star=False) if idx is not None else self.build_element
         parsed = parse_label_text(text)
         if parsed is None:
             editor.set_invalid(True)
+            hint = charge_notation_hint(text)
+            if hint:
+                star_s = "*" if star else ""
+                self.notify.emit(f"\"{text}{star_s}\" is not a valid label: write a charge as a "
+                                 f"superscript with ^, e.g. \"{hint}{star_s}\".", "warning")
             return False
         symbol, n_h, charge = parsed
         # Only store a style that was actually changed here (or already set),
@@ -3947,6 +3982,7 @@ class ChemCanvas(QSvgWidget):
         structure_changed = (new_at is not None or symbol != atom.element
                              or want_h != len(cur_h) or charge != old_charge)
         atom.label_color, atom.label_bold = new_color, new_bold
+        atom.stereo_mark = star
         if charge != old_charge:
             atom.charge = charge
             self.molecule.charge += charge - old_charge
@@ -4040,10 +4076,12 @@ class ChemCanvas(QSvgWidget):
         if not (self.build_mode or self.text_mode):
             self.reset_view()
 
-    def _atom_label_text(self, idx: int) -> str:
-        """What the atom's label reads, in the Text tool's notation ("NH_4^+")."""
+    def _atom_label_text(self, idx: int, star: bool = True) -> str:
+        """What the atom's label reads, in the Text tool's notation ("NH_4^+"),
+        with a "*" after it when the atom is marked as a stereocenter."""
         atom = self.molecule.atoms[idx]
-        return label_tex(atom.element, len(self._hidden_h_atoms(idx)), getattr(atom, "charge", 0))
+        text = label_tex(atom.element, len(self._hidden_h_atoms(idx)), getattr(atom, "charge", 0))
+        return text + ("*" if star and getattr(atom, "stereo_mark", False) else "")
 
     def _label_h_target(self, idx: int, symbol: str, n_h: Optional[int]) -> Tuple[int, List[int]]:
         """(hydrogen count the edited label asks for, hidden H atoms atom *idx* has now)."""

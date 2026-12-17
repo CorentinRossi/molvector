@@ -7726,6 +7726,7 @@ class MainWindow(QMainWindow):
         "inchi": "",
         "selection_mode": "S",
         "build_mode": "B",
+        "chem_text_tool": "T",
         "align_mode": "A",
         "measure_mode": "M",
         "copy_atoms": _mod("Ctrl+C"),
@@ -7766,7 +7767,6 @@ class MainWindow(QMainWindow):
         "chem_show_carbons": "",
         "chem_show_hydrogens": "",
         "chem_show_h_selected": "",
-        "chem_stereo_mark": "",
         "chem_mark_stereocenters": "",
         "chem_settings": "",
         "chem_check_aromaticity": "",
@@ -7786,6 +7786,7 @@ class MainWindow(QMainWindow):
     SHORTCUT_MIGRATIONS = [
         ("alt", "chem_mode", "Tab"),
         ("primary", "split_view", _mod("Ctrl+3")),
+        ("primary", "chem_text_tool", "T"),
     ]
 
     LAST_MOLECULE_FILE = paths.config_path("last_molecule.json")
@@ -7978,6 +7979,14 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(act_toggle)
         self._act_build_toggle = act_toggle
         self._shortcut_actions["build_mode"] = act_toggle
+
+        act_text_tool = QAction("Text Tool (2D)", self)
+        act_text_tool.setShortcut("T")
+        act_text_tool.setToolTip("2D view: Build Mode with the Text tool, to type atom labels "
+                                 "(press again to go back to drawing bonds)")
+        act_text_tool.triggered.connect(self._enter_text_tool)
+        edit_menu.addAction(act_text_tool)
+        self._shortcut_actions["chem_text_tool"] = act_text_tool
 
         act_align_toggle = QAction("Align Mode", self)
         act_align_toggle.setCheckable(True)
@@ -8249,13 +8258,6 @@ class MainWindow(QMainWindow):
         chem_menu.addAction(act_chem_sel_h)
         self._shortcut_actions["chem_show_h_selected"] = act_chem_sel_h
 
-        act_chem_star = QAction("Toggle * on Selected Atoms", self)
-        act_chem_star.setToolTip("Put a * beside each selected atom to mark it as a stereocenter "
-                                 "(or take it off again if they all have one)")
-        act_chem_star.triggered.connect(self._toggle_stereo_mark_on_selected)
-        chem_menu.addAction(act_chem_star)
-        self._shortcut_actions["chem_stereo_mark"] = act_chem_star
-
         act_chem_stereo = QAction("Mark Stereocenters with *", self)
         act_chem_stereo.setToolTip("Find every stereocenter with RDKit and put a * beside it "
                                    "(replacing any * already drawn)")
@@ -8427,8 +8429,8 @@ class MainWindow(QMainWindow):
         self._act_text_btn = QAction(load_colored_icon(text_path, icon_color), "Text", self)
         self._act_text_btn.setCheckable(True)
         self._act_text_btn.setToolTip(
-            "Text tool — click an atom shown as letters to edit its label "
-            "(text, color, bold)"
+            "Text tool — click an atom (its letters or a bare vertex) to edit its label "
+            "(text, color, bold); add a * (\"C*\") to mark a stereocenter, delete it to unmark"
         )
         self._act_text_btn.toggled.connect(self._toggle_text_mode)
         self._build_2d_toolbar.addAction(self._act_text_btn)
@@ -8697,6 +8699,7 @@ class MainWindow(QMainWindow):
         pane.chem_canvas.requestHistorySave.connect(if_active(self._save_history))
         pane.chem_canvas.viewChanged.connect(if_active(self._on_chem_view_changed))
         pane.chem_canvas.zoomChanged.connect(if_active(self._on_chem_zoom_changed))
+        pane.chem_canvas.notify.connect(if_active(self.show_notification))
 
         pane.frame = QFrame()
         pane.frame.setObjectName("view_pane")
@@ -10503,6 +10506,19 @@ class MainWindow(QMainWindow):
         self._chem_canvas.bond_type = kind
         self._update_status_for_mode()
 
+    def _enter_text_tool(self):
+        """T: in the 2D view, switch to Build Mode's Text tool (turning Build
+        Mode on if needed); pressed again in the Text tool, back to drawing."""
+        if not self._chem_mode:
+            self._status.showMessage("The Text tool is part of the 2D view (Build Mode).")
+            return
+        if self._act_text_btn.isChecked():
+            self._act_text_btn.setChecked(False)
+            return
+        if not self._chem_canvas.build_mode:
+            self._toggle_build_mode(True)
+        self._act_text_btn.setChecked(True)
+
     def _toggle_text_mode(self, enabled: bool):
         """Text tool — a 2D Build subtool: while on, clicking an atom drawn as
         letters edits its label (text, color, bold) instead of adding atoms
@@ -10957,24 +10973,6 @@ class MainWindow(QMainWindow):
         self._status.showMessage(
             f"{'Showing' if show else 'Hiding'} {n_h} H on {len(hosts)} atom(s)"
             + (" (Show Hydrogens is on: all H are drawn anyway)." if canvas.show_hydrogens else "."))
-
-    def _toggle_stereo_mark_on_selected(self):
-        """2D: put a * (Atom.stereo_mark) beside each selected atom — or,
-        when every selected atom already has one, take them off."""
-        canvas = self._chem_canvas
-        mol = canvas.molecule
-        if not self._chem_mode or mol is None:
-            return
-        idxs = [i for i in sorted(canvas.selected_atoms) if i < len(mol.atoms)]
-        if not idxs:
-            self.show_notification("Select atoms in the 2D view first.", "info")
-            return
-        mark = not all(mol.atoms[i].stereo_mark for i in idxs)
-        self._save_history()
-        for i in idxs:
-            mol.atoms[i].stereo_mark = mark
-        canvas.request_render()
-        self._status.showMessage(f"{'Marked' if mark else 'Unmarked'} {len(idxs)} atom(s) with *.")
 
     def _mark_stereocenters(self):
         """2D: mark every stereocenter RDKit finds with a *, and only those."""
