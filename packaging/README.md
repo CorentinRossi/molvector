@@ -7,7 +7,7 @@ Each platform has to be built on that platform; GitHub Actions does all of them
 | Platform | File | Built on |
 |---|---|---|
 | Windows x64 | `Molvector-Windows-x64.exe` (installer), `-portable.zip` | `windows-latest` |
-| macOS Apple Silicon | `Molvector-macOS-arm64.dmg` | `macos-14` |
+| macOS Apple Silicon | `Molvector-macOS-arm64.dmg` | `macos-15` |
 | macOS Intel | `Molvector-macOS-x64.dmg` | `macos-15-intel` |
 | Linux x64 | `Molvector-Linux-x86_64.AppImage` | `ubuntu-22.04` |
 
