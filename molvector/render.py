@@ -262,6 +262,14 @@ def _suppress_ob_stderr():
 # DATA MODEL
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Calcs: layers of atom colors over the default (element) colors, drawn
+# bottom to top in this order. The paint is the atoms' own colors (Paint
+# mode, the legend); Mulliken colors every atom by its charge.
+CALC_MULLIKEN = "mulliken"
+CALC_PAINT = "paint"
+CALC_ORDER = (CALC_MULLIKEN, CALC_PAINT)
+
+
 @dataclass
 class Atom:
     element: str
@@ -275,6 +283,9 @@ class Atom:
     # 2D only: draw this atom's hydrogens explicitly even with Show
     # Hydrogens off (2D Viewer > Show/Hide H on Selected Atoms).
     show_h: bool = False
+    # 2D only: draw a "*" beside the atom (a stereocenter mark; 2D Viewer >
+    # Toggle * on Selected Atoms / Mark Stereocenters).
+    stereo_mark: bool = False
     # Formal charge typed on the atom's label (Text tool, "NH_4^+"); setting
     # it shifts the molecule's total Molecule.charge by the same amount.
     charge: int = 0
@@ -286,6 +297,9 @@ class Atom:
     # atoms are kept next to each other in the atom list (see
     # contiguous_group_order); a pasted or Shift+dropped molecule is one.
     group: Optional[str] = None
+    # The atom's paint while Atom.color shows something else (Mulliken
+    # charges shown, or the paint hidden); see colors_overridden / atom_paint.
+    base_color: Optional[str] = None
 
     @property
     def pos(self) -> np.ndarray:
@@ -352,6 +366,10 @@ class Molecule:
     #   ring_bonds: {"ring": [atom indices], "atom": idx} — a substituent bond
     #     drawn from a ring's center (undetermined ortho/meta/para position)
     ring_bonds: List[dict] = field(default_factory=list)
+    # Calcs shown over the default colors, bottom to top (see CALC_ORDER),
+    # and each calc's last display settings by calc key.
+    shown_calcs: List[str] = field(default_factory=lambda: [CALC_PAINT])
+    calc_settings: Dict[str, tuple] = field(default_factory=dict)
 
 
 
@@ -1710,6 +1728,67 @@ def mulliken_gradient_color(
         t = max(0.0, min(1.0, (charge - center) / denom))
         return interpolate_color(zero_color, negative_color, t)
 
+def default_mulliken_settings(charges) -> tuple:
+    """The Mulliken calc's display settings before any change: red at the
+    lowest charge, green at the highest, black at the mean, with the
+    gradient legend shown on the canvas (not in exports).  The tuple is
+    (min, max, center, neg_color, zero_color, pos_color, legend, in_export)."""
+    return (min(charges), max(charges), sum(charges) / len(charges),
+            MULLIKEN_NEGATIVE_COLOR, MULLIKEN_ZERO_COLOR, MULLIKEN_POSITIVE_COLOR,
+            True, False)
+
+
+def colors_overridden(mol: "Molecule") -> bool:
+    """Does Atom.color show something other than the paint?  Then the
+    paint is kept in Atom.base_color."""
+    return CALC_MULLIKEN in mol.shown_calcs or CALC_PAINT not in mol.shown_calcs
+
+
+def atom_paint(mol: "Molecule", atom: "Atom") -> Optional[str]:
+    """*atom*'s paint (its own color), whatever calcs are shown."""
+    return atom.base_color if colors_overridden(mol) else atom.color
+
+
+def apply_calcs(mol: "Molecule", paints: Optional[List[Optional[str]]] = None) -> None:
+    """Set every Atom.color from the calcs shown: the paint over the
+    Mulliken colors over the default colors (None).  *paints*: the atoms'
+    paint, read before mol.shown_calcs changed (default: read now)."""
+    if paints is None:
+        paints = [atom_paint(mol, a) for a in mol.atoms]
+    over = colors_overridden(mol)
+    show_paint = CALC_PAINT in mol.shown_calcs
+    charges = mol.mulliken_charges if CALC_MULLIKEN in mol.shown_calcs else None
+    if charges is not None and len(charges) != len(mol.atoms):
+        charges = None
+    st = (mol.calc_settings.get(CALC_MULLIKEN) or default_mulliken_settings(charges)) if charges else None
+    for i, (atom, paint) in enumerate(zip(mol.atoms, paints)):
+        color = None
+        if charges is not None:
+            color = mulliken_gradient_color(charges[i], st[0], st[1], st[3], st[4], st[5], st[2])
+        if show_paint and paint:
+            color = paint
+        atom.color = color
+        atom.base_color = paint if over else None
+
+
+def set_shown_calcs(mol: "Molecule", shown) -> None:
+    """Show the calcs *shown* (keys of CALC_ORDER), hide the others."""
+    paints = [atom_paint(mol, a) for a in mol.atoms]
+    mol.shown_calcs = [k for k in CALC_ORDER if k in shown]
+    apply_calcs(mol, paints)
+
+
+def paint_atoms(mol: "Molecule", indices, color: Optional[str]) -> None:
+    """Paint the atoms at *indices* with *color* (None: remove their paint),
+    showing the Paint calc so the change is seen."""
+    paints = [atom_paint(mol, a) for a in mol.atoms]
+    for i in indices:
+        paints[i] = color
+    if CALC_PAINT not in mol.shown_calcs:
+        mol.shown_calcs = [k for k in CALC_ORDER if k in mol.shown_calcs or k == CALC_PAINT]
+    apply_calcs(mol, paints)
+
+
 def compute_gradient_stops(
     base: str, dark: str, li: float,
     roughness: float = 1.0,
@@ -1950,7 +2029,7 @@ def connected_atoms(mol: "Molecule", start: int) -> List[int]:
     return sorted(seen)
 
 
-_FRAGMENT_ATOM_FIELDS = ("color", "label_color", "label_bold", "show_h", "charge", "group")
+_FRAGMENT_ATOM_FIELDS = ("color", "label_color", "label_bold", "show_h", "stereo_mark", "charge", "group")
 
 
 def fragment_to_dict(mol: "Molecule", indices) -> dict:
@@ -2003,7 +2082,8 @@ def merge_fragment(mol: "Molecule", frag: "Molecule", group: Optional[str] = Non
     renames: Dict[str, str] = {}
     for a in frag.atoms:
         a = Atom(a.element, a.x, a.y, a.z, color=a.color, label_color=a.label_color,
-                 label_bold=a.label_bold, show_h=a.show_h, charge=a.charge, group=a.group)
+                 label_bold=a.label_bold, show_h=a.show_h, stereo_mark=a.stereo_mark,
+                 charge=a.charge, group=a.group)
         if group is not None:
             a.group = group
         elif a.group is not None:

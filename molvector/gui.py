@@ -101,13 +101,14 @@ from molvector.render import (
     Atom, Bond,
     optimize_geometry, ensure_openbabel, openbabel_unavailable_message, _suppress_ob_stderr, calculate_rotational_constants, calculate_dipole_moment, generate_inchi, check_valence_issues,
     center_positions, ATOMIC_MASSES, mulliken_gradient_color,
+    CALC_MULLIKEN, CALC_PAINT, default_mulliken_settings, atom_paint, apply_calcs, set_shown_calcs, paint_atoms,
     spin_multiplicity, gaussian_atom_label,
     MULLIKEN_NEGATIVE_COLOR, MULLIKEN_ZERO_COLOR, MULLIKEN_POSITIVE_COLOR,
     SEQUENTIAL_NUMBERING, atom_numberings, atom_number_labels,
     FRAGMENT_MIME, molecule_groups, group_atoms, unique_group_name, regroup, delete_atoms,
     connected_atoms, fragment_to_dict, fragment_from_dict, merge_fragment, rigid_transform,
 )
-from molvector.chemvector import (ChemCanvas, paint_svg_unscaled, HAS_RDKIT, check_aromaticity, alt_click, ALT_CLICK_HINT,
+from molvector.chemvector import (ChemCanvas, paint_svg_unscaled, HAS_RDKIT, check_aromaticity, find_stereocenters, alt_click, ALT_CLICK_HINT,
                                   best_fit_plane_normal, face_plane_rotation)
 from molvector import native_guard, paths
 
@@ -804,8 +805,12 @@ def _stylesheet(t: dict) -> str:
     QTableWidget {{ background: {t['DARK_BG']}; gridline-color: {t['BORDER']}; border: 1px solid {t['BORDER']}; }}
     QHeaderView::section {{ background: {t['CARD_BG']}; color: {t['FG']}; border: 1px solid {t['BORDER']}; }}
     
-    QLabel#dim {{
+    QLabel#dim, QCheckBox#dim, QCheckBox#calc_locked {{
         color:{t['FG_DIM']}; font-size:11px;
+    }}
+    QCheckBox#calc_locked {{ font-style:italic; }}
+    QCheckBox#calc_locked::indicator:checked {{
+        background:{t['FG_DIM']}; border-color:{t['FG_DIM']};
     }}
     QFrame#view_switch {{
         background:{t['PANEL_BG']}; border:1px solid {t['BORDER']}; border-radius:11px;
@@ -1894,7 +1899,7 @@ class SettingsDialog(QDialog):
             self._restore_cb.setChecked(False)
             self._start_view_combo.setCurrentText("3D")
             self._fast_render_cb.setChecked(False)
-            self._quick_svg_widget_cb.setChecked(False)
+            self._quick_svg_widget_cb.setChecked(True)
             self._quick_widget_format_combo.setCurrentIndex(0)   # SVG
             self._quick_widget_area_combo.setCurrentIndex(0)     # Full view
             self._font_size_spin.setValue(100)
@@ -1944,7 +1949,7 @@ class SettingsDialog(QDialog):
                     "start_view": data.get("start_view", "3D"),
                     "fast_render": data.get("fast_render", False),
                     "show_debug_menu": data.get("show_debug_menu", False),
-                    "quick_svg_export_widget": data.get("quick_svg_export_widget", False),
+                    "quick_svg_export_widget": data.get("quick_svg_export_widget", True),
                     "quick_export_widget_format": data.get("quick_export_widget_format", "svg"),
                     "quick_export_widget_crop": data.get("quick_export_widget_crop", False),
                     "ui_font_size": data.get("ui_font_size", 100),
@@ -2357,7 +2362,7 @@ class CalculationsDialog(QDialog):
     colorByCharge = pyqtSignal(float, float, float, str, str, str, bool, bool)  # (range_min, range_max, center, neg_color, zero_color, pos_color, show_legend, include_in_export)
     clearAtomColors = pyqtSignal()
 
-    def __init__(self, mol: Molecule, parent=None):
+    def __init__(self, mol: Molecule, parent=None, mulliken_settings: Optional[tuple] = None):
         super().__init__(parent)
         self.setWindowTitle(f"Calculations — {mol.name}")
         self.setMinimumSize(650, 500)
@@ -2535,15 +2540,12 @@ class CalculationsDialog(QDialog):
             # Red/green default to the actual min/max partial charges. The
             # neutral ("0") colour sits at the mean charge by default, not
             # literal zero, but it's freely editable to any value by typing.
-            init_center = sum(charges) / len(charges)
-            data_min = min(charges)
-            data_max = max(charges)
+            # The settings last shown (the Calcs section keeps them), else the
+            # defaults, gradient legend on.
+            (data_min, data_max, init_center, neg_c, zero_c, pos_c,
+             init_legend, init_export) = mulliken_settings or default_mulliken_settings(charges)
 
-            self._mulliken_colors = {
-                "neg": MULLIKEN_NEGATIVE_COLOR,
-                "zero": MULLIKEN_ZERO_COLOR,
-                "pos": MULLIKEN_POSITIVE_COLOR,
-            }
+            self._mulliken_colors = {"neg": neg_c, "zero": zero_c, "pos": pos_c}
 
             self._mulliken_min = QDoubleSpinBox()
             self._mulliken_min.setDecimals(4)
@@ -2579,11 +2581,13 @@ class CalculationsDialog(QDialog):
             self._update_mulliken_bar()
 
             self._mulliken_legend_check = QCheckBox("Show gradient legend on canvas")
+            self._mulliken_legend_check.setChecked(init_legend)
             self._mulliken_legend_check.toggled.connect(lambda _: self._emit_color_by_charge())
             cbl.addRow(self._mulliken_legend_check)
 
             self._mulliken_export_check = QCheckBox("Include gradient in exports")
-            self._mulliken_export_check.setEnabled(False)
+            self._mulliken_export_check.setChecked(init_export)
+            self._mulliken_export_check.setEnabled(init_legend)
             self._mulliken_legend_check.toggled.connect(self._mulliken_export_check.setEnabled)
             self._mulliken_export_check.toggled.connect(lambda _: self._emit_color_by_charge())
             cbl.addRow(self._mulliken_export_check)
@@ -2593,7 +2597,8 @@ class CalculationsDialog(QDialog):
             btn_apply_color.setAutoDefault(False)
             btn_apply_color.clicked.connect(self._emit_color_by_charge)
             btn_row.addWidget(btn_apply_color)
-            btn_clear_color = QPushButton("Clear Colors")
+            btn_clear_color = QPushButton("Default Colors")
+            btn_clear_color.setToolTip("Hide the Mulliken colors: back to the atoms' own colors")
             btn_clear_color.setAutoDefault(False)
             btn_clear_color.clicked.connect(self._clear_mulliken_colors)
             btn_row.addWidget(btn_clear_color)
@@ -2640,8 +2645,6 @@ class CalculationsDialog(QDialog):
         )
 
     def _clear_mulliken_colors(self):
-        self._mulliken_legend_check.setChecked(False)
-        self._mulliken_export_check.setChecked(False)
         self.clearAtomColors.emit()
 
     def _on_freq_sel(self, table):
@@ -4093,7 +4096,7 @@ class GroupsPanel(QGroupBox):
         # The checked look follows the view's selection (set_selection), not clicks
         btn.clicked.connect(lambda _c, n=name, b=btn: (
             b.setChecked(not b.isChecked()),
-            self.groupSelected.emit(n, bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier))))
+            self.groupSelected.emit(n, shift_key_down())))
         if name:
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             btn.customContextMenuRequested.connect(lambda pos, n=name, b=btn: self._group_menu(n, b, pos))
@@ -4116,6 +4119,103 @@ class GroupsPanel(QGroupBox):
             members = self._group_members[name]
             btn.setChecked(bool(members) and members <= sel)
 
+
+
+class CalcsPanel(QGroupBox):
+    """The sidebar's Calcs section, styled as the Elements one: the color
+    layers of the molecule, each shown or hidden with its check box, drawn
+    bottom to top in the list's order.  "Default colors" (the element
+    colors) is always there and cannot be hidden."""
+    calcToggled = pyqtSignal(str, bool)      # (calc key, shown)
+
+    DEFAULT_KEY = "default"
+    MAX_VISIBLE_ROWS = 10
+
+    def __init__(self, parent=None):
+        super().__init__("Calcs", parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10,14,10,10)
+        outer.setSpacing(0)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._scroll)
+
+        rows_widget = QWidget()
+        self._layout = QVBoxLayout(rows_widget)
+        self._layout.setSpacing(6)
+        self._layout.setContentsMargins(0,0,0,0)
+        self._layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._scroll.setWidget(rows_widget)
+
+        self._rows: list = []
+        self._checks: Dict[str, QCheckBox] = {}
+
+    def set_calcs(self, calcs: List[Tuple[str, str, bool]]):
+        """Show *calcs*, (key, label, shown) each, bottom layer first."""
+        if [k for k, _l, _s in calcs] == list(self._checks):
+            # Same calcs: only their check boxes (no rebuild from inside a
+            # check box's own toggled signal)
+            for key, _label, shown in calcs:
+                cb = self._checks[key]
+                cb.blockSignals(True)
+                cb.setChecked(shown)
+                cb.blockSignals(False)
+            return
+        for w in self._rows:
+            w.hide()
+            w.deleteLater()
+        self._rows.clear()
+        self._checks.clear()
+        for key, label, shown in calcs:
+            cb = QCheckBox(label)
+            cb.setObjectName("dim")
+            cb.setChecked(shown)
+            if key == self.DEFAULT_KEY:
+                # Always shown: grayed, locked look
+                cb.setObjectName("calc_locked")
+                cb.setEnabled(False)
+                cb.setToolTip("The element colors are always shown, under the other calcs: "
+                              "they cannot be hidden")
+            else:
+                cb.setToolTip(f"{label}: check to show, uncheck to hide")
+                cb.toggled.connect(lambda on, k=key: self.calcToggled.emit(k, on))
+            # A full row each: the 14 px indicator must not reach the next one
+            cb.ensurePolished()
+            cb.setFixedHeight(max(cb.sizeHint().height(), 20))
+            self._layout.addWidget(cb)
+            self._rows.append(cb)
+            self._checks[key] = cb
+        self._update_scroll_height()
+
+    def count(self) -> int:
+        return len(self._rows)
+
+    def is_shown(self, key: str) -> bool:
+        cb = self._checks.get(key)
+        return cb is not None and cb.isChecked()
+
+    def set_shown(self, key: str, shown: bool):
+        """Check or uncheck *key* as a click would."""
+        self._checks[key].setChecked(shown)
+
+    def _update_scroll_height(self):
+        # As LegendPanel._update_scroll_height
+        n = len(self._rows)
+        if n == 0:
+            self._scroll.setMinimumHeight(0)
+            self._scroll.setMaximumHeight(0)
+        else:
+            row_h = self._rows[0].maximumHeight()   # fixed in set_calcs
+            spacing = self._layout.spacing()
+            visible_rows = min(n, self.MAX_VISIBLE_ROWS)
+            visible_h = visible_rows * row_h + (visible_rows - 1) * spacing
+            self._scroll.setMinimumHeight(visible_h)
+            self._scroll.setMaximumHeight(visible_h)
+        self.setFixedHeight(self.sizeHint().height())
 
 
 class LegendPanel(QGroupBox):
@@ -4154,9 +4254,14 @@ class LegendPanel(QGroupBox):
         self._custom_atom_map.clear()
 
         # Standard entries — one per element for atoms without custom colors
+        # The atoms' paint, listed only while the Paint calc is shown
+        # (Mulliken charges has its own gradient legend).
+        show_paint = CALC_PAINT in mol.shown_calcs
+        def own(atom):
+            return atom_paint(mol, atom) if show_paint else None
         seen_elem: set = set()
         for atom in mol.atoms:
-            if atom.color:
+            if own(atom):
                 continue
             e = atom.element
             if e in seen_elem:
@@ -4169,14 +4274,14 @@ class LegendPanel(QGroupBox):
         # Custom entries — atoms with per-atom color override
         custom_counts: Dict[str, int] = {}
         for idx, atom in enumerate(mol.atoms):
-            if not atom.color:
+            if not own(atom):
                 continue
             e = atom.element
             custom_counts[e] = custom_counts.get(e, 0) + 1
             n = custom_counts[e]
             label = f"{e} - Custom {n}"
             self._custom_atom_map[label] = idx
-            self._add_row(label, atom.color, label, clickable=True, custom=True)
+            self._add_row(label, own(atom), label, clickable=True, custom=True)
 
         self._update_scroll_height()
 
@@ -5141,6 +5246,17 @@ class CatalogDialog(QDialog):
             QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel)
         self._buttons.accepted.connect(self.accept)
         self._buttons.rejected.connect(self.reject)
+        # Shift held when the molecule is opened: add it to the one on screen
+        # as a new group (as a Shift+dropped file). The Open button says so
+        # while Shift is down.
+        self.add_as_group = False
+        self._open_btn = self._buttons.button(QDialogButtonBox.StandardButton.Open)
+        self._open_btn.setToolTip("Open the molecule (Shift: add it to the one on screen as a new group)")
+        self._open_text = self._open_btn.text()
+        self._shift_timer = QTimer(self)
+        self._shift_timer.setInterval(100)
+        self._shift_timer.timeout.connect(self._update_open_button)
+        self._shift_timer.start()
         # My molecules only: rename / delete the selected one.
         self._rename_btn = self._buttons.addButton("Rename…", QDialogButtonBox.ButtonRole.ActionRole)
         self._rename_btn.clicked.connect(self._rename_user)
@@ -5176,6 +5292,16 @@ class CatalogDialog(QDialog):
                          f"bundled copy fetched {nice(src.get('fetched'))}")
         label.setOpenExternalLinks(True)
         return label
+
+    def _update_open_button(self):
+        text = "Add as Group" if shift_key_down() else self._open_text
+        if self._open_btn.text() != text:
+            self._open_btn.setText(text)
+
+    def accept(self):
+        self.add_as_group = shift_key_down()
+        self._shift_timer.stop()
+        super().accept()
 
     def _on_header_clicked(self, column: int):
         """Name header: sort by name; Mass header: by mass, flipping direction on each click."""
@@ -6303,10 +6429,9 @@ class MoleculeCanvas(QSvgWidget):
             if idx is not None and self.molecule:
                 self.requestHistorySave.emit()
                 mod = event.modifiers()
-                if mod & Qt.KeyboardModifier.ShiftModifier:
-                    self.molecule.atoms[idx].color = None
-                else:
-                    self.molecule.atoms[idx].color = self._paint_color
+                paint_atoms(self.molecule, [idx],
+                            None if mod & Qt.KeyboardModifier.ShiftModifier else self._paint_color)
+                self._cached_grad_stops.clear()
                 self.moleculeChanged.emit()
                 self.request_render()
                 return
@@ -6321,7 +6446,9 @@ class MoleculeCanvas(QSvgWidget):
                 self._sel_press_shift = bool(mod & Qt.KeyboardModifier.ShiftModifier)
                 self._sel_press_rotate = alt_click(mod)
                 return
-            self.selected_atoms.clear()
+            # Shift: the rectangle adds to the selection, never clears it
+            if not (mod & Qt.KeyboardModifier.ShiftModifier):
+                self.selected_atoms.clear()
             self._sel_drag_start = event.position().toPoint()
             self._sel_rect = QRectF()
             self.request_render()
@@ -6901,8 +7028,9 @@ class MoleculeCanvas(QSvgWidget):
             # Released without dragging: a plain click on the atom
             idx = self._sel_press_idx
             self._sel_press_idx = None
-            if self._sel_press_shift:
-                self.selected_atoms ^= {idx}
+            if self._sel_press_shift or (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                # Shift only ever adds to the selection
+                self.selected_atoms.add(idx)
             else:
                 self.selected_atoms = {idx} if idx not in self.selected_atoms else set()
             self.request_render()
@@ -7638,6 +7766,8 @@ class MainWindow(QMainWindow):
         "chem_show_carbons": "",
         "chem_show_hydrogens": "",
         "chem_show_h_selected": "",
+        "chem_stereo_mark": "",
+        "chem_mark_stereocenters": "",
         "chem_settings": "",
         "chem_check_aromaticity": "",
         "open_test": _mod("Ctrl+Shift+T"),
@@ -8119,6 +8249,21 @@ class MainWindow(QMainWindow):
         chem_menu.addAction(act_chem_sel_h)
         self._shortcut_actions["chem_show_h_selected"] = act_chem_sel_h
 
+        act_chem_star = QAction("Toggle * on Selected Atoms", self)
+        act_chem_star.setToolTip("Put a * beside each selected atom to mark it as a stereocenter "
+                                 "(or take it off again if they all have one)")
+        act_chem_star.triggered.connect(self._toggle_stereo_mark_on_selected)
+        chem_menu.addAction(act_chem_star)
+        self._shortcut_actions["chem_stereo_mark"] = act_chem_star
+
+        act_chem_stereo = QAction("Mark Stereocenters with *", self)
+        act_chem_stereo.setToolTip("Find every stereocenter with RDKit and put a * beside it "
+                                   "(replacing any * already drawn)")
+        act_chem_stereo.setEnabled(HAS_RDKIT)
+        act_chem_stereo.triggered.connect(self._mark_stereocenters)
+        chem_menu.addAction(act_chem_stereo)
+        self._shortcut_actions["chem_mark_stereocenters"] = act_chem_stereo
+
         chem_menu.addSeparator()
 
         act_chem_aromaticity = QAction("Check Aromaticity", self)
@@ -8439,6 +8584,13 @@ class MainWindow(QMainWindow):
         sl.addWidget(self._calc_group)
         self._calc_group.hide()
 
+        # Calcs (see CalcsPanel), shown only while there is a calc beyond
+        # the default colors
+        self._calcs_panel = CalcsPanel()
+        self._calcs_panel.calcToggled.connect(self._set_calc_shown)
+        sl.addWidget(self._calcs_panel)
+        self._calcs_panel.hide()
+
         # Legend
         self._legend = LegendPanel()
         self._legend.elementColorChanged.connect(self._on_legend_color_changed)
@@ -8455,7 +8607,7 @@ class MainWindow(QMainWindow):
 
         # Quick SVG export drag widget (toggle in Settings > General)
         self._quick_svg_tmp_path: Optional[str] = None
-        self._quick_svg_widget_enabled = False
+        self._quick_svg_widget_enabled = True
         self._quick_widget_format = "svg"   # a QUICK_WIDGET_FORMATS key (Settings → General)
         self._quick_widget_crop = False     # fit to content rather than the full view
         self._quick_svg_drag = _DragWidget(self._get_quick_svg_path, sidebar)
@@ -9182,6 +9334,19 @@ class MainWindow(QMainWindow):
             return
         from molvector import catalog
         rec = dlg.selected_record
+        mol = self._canvas.molecule
+        if dlg.add_as_group and mol is not None and mol.atoms:
+            # Shift: beside the molecule on screen, as a new group (see _import_as_group)
+            try:
+                frag = catalog.to_molecule(rec)
+            except Exception as e:
+                log_path = _log_error(f"Failed to load catalog entry {rec['id']}", e)
+                self.show_notification("Failed to load catalog entry.", "error", 0, log_file=log_path)
+                return
+            if self._chem_mode:
+                self._toggle_chem_mode(False)
+            self._add_fragment(frag, rec["name"], what="Added", group_existing=True)
+            return
         try:
             self._display_loaded_molecule(catalog.to_molecule(rec), "Catalog", "")
             self.show_notification(f"Loaded {rec['name']} from the catalog", "success")
@@ -9215,41 +9380,73 @@ class MainWindow(QMainWindow):
     def _show_calculations_dialog(self):
         mol = self._canvas.molecule
         if not mol: return
-        dlg = CalculationsDialog(mol, parent=self)
+        dlg = CalculationsDialog(mol, parent=self, mulliken_settings=mol.calc_settings.get(CALC_MULLIKEN))
         dlg.modeSelected.connect(self._show_vibration)
         dlg.stateSelected.connect(self._show_excited_state)
         dlg.viewSpectrum.connect(self._on_view_spectrum)
         dlg.animationToggled.connect(self._on_anim_toggle)
         dlg.vectorsToggled.connect(self._on_vectors_toggle)
         dlg.colorByCharge.connect(self._color_atoms_by_mulliken)
-        dlg.clearAtomColors.connect(self._clear_paint)
+        dlg.clearAtomColors.connect(lambda: self._set_calc_shown(CALC_MULLIKEN, False))
         dlg.finished.connect(self._on_calculations_closed)
         self._show_tool_window(dlg)
 
     def _color_atoms_by_mulliken(self, range_min: float, range_max: float, center: float,
                                   neg_color: str, zero_color: str, pos_color: str,
                                   show_legend: bool, include_in_export: bool):
+        """Show the Mulliken calc with these settings (Calculation Results)."""
         mol = self._canvas.molecule
         if not mol or not mol.mulliken_charges:
             return
-        for atom, charge in zip(mol.atoms, mol.mulliken_charges):
-            atom.color = mulliken_gradient_color(charge, range_min, range_max, neg_color, zero_color, pos_color, center)
+        mol.calc_settings[CALC_MULLIKEN] = (range_min, range_max, center, neg_color, zero_color, pos_color,
+                                            show_legend, include_in_export)
+        self._set_calc_shown(CALC_MULLIKEN, True)
+        self._status.showMessage(f"Coloured {len(mol.atoms)} atom(s) by Mulliken charge.")
+
+    def _set_calc_shown(self, key: str, shown: bool):
+        """Show or hide the calc *key* (its check box in the Calcs section)."""
+        mol = self._canvas.molecule
+        if mol is None:
+            return
+        keys = set(mol.shown_calcs)
+        if shown:
+            keys.add(key)
+        else:
+            keys.discard(key)
+        set_shown_calcs(mol, keys)
+        self._after_calcs_changed(mol)
+
+    def _after_calcs_changed(self, mol):
+        """Atom colors changed by the calcs: redraw, legends and Calcs section."""
         self._canvas.color_overrides = {}
         self._color_overrides = {}
-        self._canvas.mulliken_legend = (range_min, range_max, center, neg_color, zero_color, pos_color) if show_legend else None
-        self._canvas.mulliken_legend_in_export = include_in_export
-        # Re-applying the gradient reassigns the SAME atom indices new colours;
-        # without invalidating the per-atom gradient-stop cache, the renderer
-        # keeps drawing the stale stops from the previous application.
+        # The same atom indices get new colours: drop the cached gradient stops
         self._canvas._cached_grad_stops.clear()
-        # NOT self._legend.update_for(): it builds one sidebar row per
-        # custom-coloured atom, and Mulliken coloring gives every atom its
-        # own colour — for a few hundred atoms that rebuild alone takes over
-        # a second and freezes the UI on every drag/edit. The gradient bar
-        # (in the dialog and, if enabled, on the canvas) is the legend for
-        # this mode; the per-element sidebar legend isn't meaningful here.
+        self._legend.update_for(mol, self._color_overrides)
+        self._refresh_calcs_panel(mol)
         self._canvas.request_render()
-        self._status.showMessage(f"Coloured {len(mol.atoms)} atom(s) by Mulliken charge.")
+
+    def _refresh_calcs_panel(self, mol):
+        """List *mol*'s calcs in the sidebar's Calcs section, shown only when
+        there is one beyond the default colors, and draw the Mulliken
+        legend if that calc is shown (the molecule may come back from undo
+        or a new file)."""
+        calcs = [(CalcsPanel.DEFAULT_KEY, "Default colors", True)]
+        if mol is not None and mol.mulliken_charges:
+            calcs.append((CALC_MULLIKEN, "Mulliken charges", CALC_MULLIKEN in mol.shown_calcs))
+        if mol is not None and any(atom_paint(mol, a) for a in mol.atoms):
+            calcs.append((CALC_PAINT, "Paint", CALC_PAINT in mol.shown_calcs))
+        self._calcs_panel.set_calcs(calcs)
+        self._calcs_panel.setVisible(len(calcs) > 1)
+        legend, in_export = None, False
+        if mol is not None and CALC_MULLIKEN in mol.shown_calcs and mol.mulliken_charges:
+            st = mol.calc_settings.get(CALC_MULLIKEN) or default_mulliken_settings(mol.mulliken_charges)
+            if st[6]:
+                legend, in_export = tuple(st[:6]), bool(st[7])
+        if (self._canvas.mulliken_legend, self._canvas.mulliken_legend_in_export) != (legend, in_export):
+            self._canvas.mulliken_legend = legend
+            self._canvas.mulliken_legend_in_export = in_export
+            self._canvas.request_render()
 
     def _calculate_rotational_constants(self):
         mol = self._canvas.molecule
@@ -9474,10 +9671,8 @@ class MainWindow(QMainWindow):
         mol = self._canvas.molecule
         if mol is None or atom_idx < 0 or atom_idx >= len(mol.atoms):
             return
-        mol.atoms[atom_idx].color = hex_color
-        self._canvas._cached_grad_stops.clear()
-        self._canvas.request_render()
-        self._legend.update_for(mol, self._color_overrides)
+        paint_atoms(mol, [atom_idx], hex_color)
+        self._after_calcs_changed(mol)
         self._chem_canvas.request_render()
         self._status.showMessage(f"Atom {atom_idx + 1} colour set to {hex_color}.")
 
@@ -9594,6 +9789,7 @@ class MainWindow(QMainWindow):
         self._legend.update_for(mol, self._color_overrides)
         self._groups_panel.update_for(mol)
         self._groups_panel.set_selection(self._canvas.selected_atoms)
+        self._refresh_calcs_panel(mol)
         self._update_quick_svg_widget()
 
     def _show_molecule_info(self):
@@ -9871,7 +10067,7 @@ class MainWindow(QMainWindow):
 
     def _update_quick_svg_widget(self):
         """Show/hide the sidebar quick export drag widget, in its format, per the current settings."""
-        enabled = bool(getattr(self, "_quick_svg_widget_enabled", False))
+        enabled = bool(getattr(self, "_quick_svg_widget_enabled", True))
         _key, label, button, ext, _bg = self._quick_widget_preset()
         self._quick_svg_drag.set_format(button)
         self._quick_svg_drag.setToolTip("Drag the current view into an SVG editor" if ext == ".svg"
@@ -10478,13 +10674,9 @@ class MainWindow(QMainWindow):
         if not sel:
             return
         hex_col = self._canvas._paint_color
-        for idx in sel:
-            mol.atoms[idx].color = hex_col
+        paint_atoms(mol, sel, hex_col)
         self._canvas.selected_atoms.clear()
-        self._canvas.color_overrides = {}
-        self._color_overrides = {}
-        self._legend.update_for(mol, {})
-        self._canvas.request_render()
+        self._after_calcs_changed(mol)
         self._status.showMessage(f"Painted {len(sel)} atom(s) with {hex_col}.")
 
     def _on_build_elem_change(self, elem: str):
@@ -10765,6 +10957,49 @@ class MainWindow(QMainWindow):
         self._status.showMessage(
             f"{'Showing' if show else 'Hiding'} {n_h} H on {len(hosts)} atom(s)"
             + (" (Show Hydrogens is on: all H are drawn anyway)." if canvas.show_hydrogens else "."))
+
+    def _toggle_stereo_mark_on_selected(self):
+        """2D: put a * (Atom.stereo_mark) beside each selected atom — or,
+        when every selected atom already has one, take them off."""
+        canvas = self._chem_canvas
+        mol = canvas.molecule
+        if not self._chem_mode or mol is None:
+            return
+        idxs = [i for i in sorted(canvas.selected_atoms) if i < len(mol.atoms)]
+        if not idxs:
+            self.show_notification("Select atoms in the 2D view first.", "info")
+            return
+        mark = not all(mol.atoms[i].stereo_mark for i in idxs)
+        self._save_history()
+        for i in idxs:
+            mol.atoms[i].stereo_mark = mark
+        canvas.request_render()
+        self._status.showMessage(f"{'Marked' if mark else 'Unmarked'} {len(idxs)} atom(s) with *.")
+
+    def _mark_stereocenters(self):
+        """2D: mark every stereocenter RDKit finds with a *, and only those."""
+        canvas = self._chem_canvas
+        mol = canvas.molecule
+        if not self._chem_mode or mol is None or not mol.atoms:
+            return
+        if not HAS_RDKIT:
+            self.show_notification("Finding stereocenters needs RDKit.", "info")
+            return
+        try:
+            centers = set(find_stereocenters(mol))
+        except Exception as e:
+            log_path = _log_error("Could not find stereocenters", e)
+            self.show_notification("RDKit could not read this structure to find its stereocenters.",
+                                   "warning", log_file=log_path)
+            return
+        if not centers and not any(a.stereo_mark for a in mol.atoms):
+            self.show_notification("No stereocenters found.", "info")
+            return
+        self._save_history()
+        for i, a in enumerate(mol.atoms):
+            a.stereo_mark = i in centers
+        canvas.request_render()
+        self._status.showMessage(f"Marked {len(centers)} stereocenter(s) with *.")
 
     def _check_chem_aromaticity(self):
         """2D Viewer only: perceive aromaticity from the molecule's current
@@ -11285,7 +11520,7 @@ class MainWindow(QMainWindow):
             self._start_view_pref = g.get("start_view", "3D")
             self._canvas._fast_render = g.get("fast_render", False)
             self._show_debug_menu = g.get("show_debug_menu", False)
-            self._quick_svg_widget_enabled = g.get("quick_svg_export_widget", False)
+            self._quick_svg_widget_enabled = g.get("quick_svg_export_widget", True)
             self._quick_widget_format = g.get("quick_export_widget_format", "svg")
             self._quick_widget_crop = bool(g.get("quick_export_widget_crop", False))
             self._update_quick_svg_widget()
@@ -11430,7 +11665,7 @@ class MainWindow(QMainWindow):
         cfg = SettingsDialog.load_config() or {}
         restore = cfg.get("general", {}).get("restore_molecule", False)
         show_debug = cfg.get("general", {}).get("show_debug_menu", False)
-        quick_svg_widget = getattr(self, "_quick_svg_widget_enabled", False)
+        quick_svg_widget = getattr(self, "_quick_svg_widget_enabled", True)
         orig_quick_widget_format = getattr(self, "_quick_widget_format", "svg")
         orig_quick_widget_crop = getattr(self, "_quick_widget_crop", False)
         start_view_pref = getattr(self, "_start_view_pref", "3D")
@@ -11610,11 +11845,13 @@ class MainWindow(QMainWindow):
                     "charge": mol.charge,
                     "multiplicity": mol.multiplicity,
                     "atoms": [
-                        {"element": a.element, "x": a.x, "y": a.y, "z": a.z, "color": a.color,
+                        {"element": a.element, "x": a.x, "y": a.y, "z": a.z,
+                         "color": atom_paint(mol, a),
                          **({"charge": a.charge} if a.charge else {}),
                          **({"label_color": a.label_color} if a.label_color else {}),
                          **({"label_bold": a.label_bold} if a.label_bold is not None else {}),
                          **({"show_h": True} if a.show_h else {}),
+                         **({"stereo_mark": True} if a.stereo_mark else {}),
                          **({"numbers": a.numbers} if a.numbers else {}),
                          **({"group": a.group} if a.group is not None else {})}
                         for a in mol.atoms
@@ -11705,13 +11942,9 @@ class MainWindow(QMainWindow):
             self._chem_canvas.request_render()
             self._status.showMessage(f"Painted {len(sel)} atom(s) with {hex_col} (2D only).")
             return
-        for idx in sel:
-            mol.atoms[idx].color = hex_col
+        paint_atoms(mol, sel, hex_col)
         canvas.selected_atoms.clear()
-        self._canvas.color_overrides = {}
-        self._color_overrides = {}
-        self._legend.update_for(mol, {})
-        self._canvas.request_render()
+        self._after_calcs_changed(mol)
         self._status.showMessage(f"Painted {len(sel)} atom(s) with {hex_col}.")
 
     def _clear_paint(self):
@@ -11728,17 +11961,12 @@ class MainWindow(QMainWindow):
             self._chem_canvas.request_render()
             self._status.showMessage(f"Cleared paint on {n} atom(s) (2D only).")
             return
-        n = sum(1 for a in mol.atoms if a.color is not None)
+        n = sum(1 for a in mol.atoms if atom_paint(mol, a))
         if n == 0:
             self._status.showMessage("No painted atoms to clear.")
             return
-        for atom in mol.atoms:
-            atom.color = None
-        self._canvas.mulliken_legend = None
-        self._canvas.mulliken_legend_in_export = False
-        self._canvas._cached_grad_stops.clear()
-        self._legend.update_for(mol, self._color_overrides)
-        self._canvas.request_render()
+        paint_atoms(mol, range(len(mol.atoms)), None)
+        self._after_calcs_changed(mol)
         self._status.showMessage(f"Cleared paint on {n} atom(s).")
 
     # ── View actions ──────────────────────────────────────────────────────────

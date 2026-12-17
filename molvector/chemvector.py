@@ -821,6 +821,24 @@ def _build_rdkit_mol(mol: Molecule):
     return m
 
 
+def find_stereocenters(mol: Molecule) -> List[int]:
+    """Indices of *mol*'s stereocenters (atoms with four different
+    substituents and the like), assigned or not, perceived by RDKit.
+    Hydrogens left out of the structure count as implicit. Needs HAS_RDKIT;
+    raises if RDKit cannot read the structure."""
+    m = _build_rdkit_mol(mol)
+    if not any(a.element == "H" for a in mol.atoms):
+        # A drawing without H atoms: let RDKit fill each atom's valence
+        for a in m.GetAtoms():
+            a.SetNoImplicit(False)
+        Chem.SanitizeMol(m)
+    try:
+        centers = Chem.FindMolChiralCenters(m, includeUnassigned=True, useLegacyImplementation=False)
+    except TypeError:   # older RDKit
+        centers = Chem.FindMolChiralCenters(m, includeUnassigned=True)
+    return sorted(i for i, _ in centers)
+
+
 def _rdkit_layout(mol: Molecule) -> Tuple[Positions2D, BondInfo]:
     m3d = _build_rdkit_mol(mol)
     try:
@@ -1817,6 +1835,24 @@ def _draw_bond(dwg, group, ax, ay, bx, by, order: int, kind: str, apex_is_i: boo
     offset_line(gap, TRIPLE_BOND_FLANK_TRIM)
 
 
+def _free_direction(avoid: List[float], prefer: float) -> float:
+    """Direction (radians, canvas y-down) for a small mark beside an atom:
+    the one farthest from every angle in *avoid* (its bonds, its hidden-H
+    text, other marks), leaning toward *prefer* when the room is about even."""
+    if not avoid:
+        return prefer
+    best, best_score = prefer, -math.inf
+    for k in range(72):
+        d = prefer + k * math.pi / 36
+        clear = min(abs((d - a + math.pi) % (2 * math.pi) - math.pi) for a in avoid)
+        off = abs((d - prefer + math.pi) % (2 * math.pi) - math.pi)
+        # Clearance beyond 60 degrees hardly matters; then stay near *prefer*
+        score = min(clear, math.radians(60)) - 0.15 * off + 0.05 * clear
+        if score > best_score:
+            best, best_score = d, score
+    return best
+
+
 def render_chemvector(
     mol: Molecule,
     positions: Positions2D,
@@ -2311,6 +2347,54 @@ def render_chemvector(
     dwg.add(mask_group)
     dwg.add(text_group)
 
+    # Beside-atom marks: the stereocenter "*" (Atom.stereo_mark) and the atom
+    # numbers each go in a free gap between the atom's bonds, just outside its
+    # label, and never in the same spot.
+    h_side_angle = {"right": 0.0, "left": math.pi, "below": math.pi / 2, "above": -math.pi / 2}
+    mark_dirs: Dict[int, List[float]] = {}
+
+    def beside_point(i: int, size: float, prefer: float) -> Tuple[float, float, float]:
+        """(x, y, direction) of a small mark of font size *size* beside atom *i*."""
+        x, y = to_canvas(i)
+        avoid = list(bond_angles.get(i, []))
+        if hidden_h_count.get(i, 0) and i in label_h_side:
+            avoid.append(h_side_angle.get(label_h_side[i], 0.0))
+        cb = charge_box_by_atom.get(i)
+        if cb:
+            avoid.append(math.atan2((cb[2] + cb[3]) / 2, (cb[0] + cb[1]) / 2))
+        avoid += mark_dirs.get(i, [])
+        direction = _free_direction(avoid, prefer)
+        mark_dirs.setdefault(i, []).append(direction)
+        ux, uy = math.cos(direction), math.sin(direction)
+        box = label_box_by_atom.get(i)
+        if box:
+            if cb:
+                box = (min(box[0], cb[0]), max(box[1], cb[1]), min(box[2], cb[2]), max(box[3], cb[3]))
+            # Out of the label's box along that direction
+            bx0, bx1, by0, by1 = box
+            tx = (bx1 if ux > 0 else -bx0) / abs(ux) if abs(ux) > 1e-6 else math.inf
+            ty = (by1 if uy > 0 else -by0) / abs(uy) if abs(uy) > 1e-6 else math.inf
+            dist = min(tx, ty) + size * 0.4
+        else:
+            dist = size * 0.75
+        return x + ux * dist, y + uy * dist, direction
+
+    star_atoms = [i for i in sorted(visible) if i in positions and getattr(mol.atoms[i], "stereo_mark", False)]
+    if star_atoms:
+        star_group = dwg.g(id="chem_stereo_marks")
+        star_fs = font_size * 0.8
+        for i in star_atoms:
+            atom = mol.atoms[i]
+            color = atom.label_color or (mono_label_color if label_color_mode == "black" or i not in label_box_by_atom
+                                         else base_colors.get(atom.element, DEFAULT_BASE))
+            sx, sy, _ = beside_point(i, star_fs, -math.pi / 4)   # upper right, like a superscript
+            # An asterisk sits high in its em box (about 0.43-0.72 em above
+            # the baseline): drop the baseline so the glyph is centered on (sx, sy).
+            star_group.add(dwg.text(
+                "*", insert=(sx, sy + star_fs * 0.58), text_anchor="middle",
+                font_size=f"{star_fs:.1f}", font_family=font_family, font_weight="bold", fill=color))
+        dwg.add(star_group)
+
     if atom_numbers:
         num_group = dwg.g(id="chem_atom_numbers")
         num_fs = font_size * 0.5
@@ -2318,27 +2402,7 @@ def render_chemvector(
         for i in visible:
             if i not in atom_numbers or i not in positions:
                 continue
-            x, y = to_canvas(i)
-            angles = sorted(a % (2 * math.pi) for a in bond_angles.get(i, []))
-            if not angles:
-                direction = -math.pi / 4   # upper right
-            else:
-                # Middle of the widest gap between consecutive bonds
-                gaps = [((angles[(k + 1) % len(angles)] - a) % (2 * math.pi) or 2 * math.pi, a)
-                        for k, a in enumerate(angles)]
-                gap, start = max(gaps)
-                direction = start + gap / 2
-            ux, uy = math.cos(direction), math.sin(direction)
-            box = label_box_by_atom.get(i)
-            if box:
-                # Out of the label's box along that direction
-                bx0, bx1, by0, by1 = box
-                tx = (bx1 if ux > 0 else -bx0) / abs(ux) if abs(ux) > 1e-6 else math.inf
-                ty = (by1 if uy > 0 else -by0) / abs(uy) if abs(uy) > 1e-6 else math.inf
-                dist = min(tx, ty) + num_fs * 0.45
-            else:
-                dist = num_fs * 0.9
-            nx, ny = x + ux * dist, y + uy * dist
+            nx, ny, _ = beside_point(i, num_fs, -math.pi / 4)
             num_group.add(dwg.text(
                 atom_numbers[i], insert=(nx, ny + num_fs * 0.35), text_anchor="middle",
                 font_size=f"{num_fs:.1f}", font_family=font_family, fill=num_color))
@@ -3505,7 +3569,9 @@ class ChemCanvas(QSvgWidget):
                     self.selected_atoms = set(ring)
                 self.request_render()
                 return
-            self.selected_atoms.clear()
+            # Shift only ever adds to the selection: never clear it
+            if not (mod & Qt.KeyboardModifier.ShiftModifier):
+                self.selected_atoms.clear()
             self.request_render()
             return
 
@@ -3652,8 +3718,9 @@ class ChemCanvas(QSvgWidget):
             # Released without dragging: a plain click on the atom
             idx = self._sel_press_idx
             self._sel_press_idx = None
-            if self._sel_press_shift:
-                self.selected_atoms ^= {idx}
+            if self._sel_press_shift or (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                # Shift only ever adds to the selection
+                self.selected_atoms.add(idx)
             else:
                 self.selected_atoms = {idx} if idx not in self.selected_atoms else set()
             self.request_render()
