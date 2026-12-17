@@ -42,7 +42,7 @@ Measure mode (M):
                    click an atom label to edit its text, color and boldness
 
 Menus:
-  File          Open / Save As / Export SVG / Export View / Quick SVG Export / Quit
+  File          Open / Save As / Export SVG / Export View / Quick Export (SVG, PNG, JPEG, PDF) / Quit
   Edit          Settings / Style / Shortcuts / Info / Edit Charge / InChI / Selection Mode / Build Mode / Align Mode
   View          Reset View / Preset orientations / Split View / Docking / Show Atoms # / Overlay Settings
   Calculations  Generate G16 Input / Calculate Rotational Constants / Calculate Dipole Moment / Open Terminal / Calculation Results
@@ -76,7 +76,7 @@ from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtCore import (
     Qt, QByteArray, QPoint, QPointF, pyqtSignal, pyqtProperty, QTimer, QSize, QRect, QRectF,
     QUrl, QMimeData, QEvent, QObject, QThread, QProcess, QProcessEnvironment, QPropertyAnimation, QEasingCurve,
-    QLoggingCategory,
+    QLoggingCategory, QSizeF, QMarginsF,
 )
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QPalette, QFont, QCursor, QIcon, QPixmap, QImage, QPainter, QFontDatabase, QIconEngine, QPainterPath, QPdfWriter, QPageSize, QKeySequence, QDesktopServices, QTextCursor, QPen, QLinearGradient, QBrush
 from PyQt6.QtGui import QDrag, QMouseEvent
@@ -1188,8 +1188,8 @@ class SettingsDialog(QDialog):
                  axes_position="bottom-left", principal_axes_position="bottom-left",
                  restore_molecule=False, start_view="3D", fast_render=False, show_debug_menu=False, live_callback=None,
                  shortcut_actions=None, alt_shortcut_defaults=None, parent=None,
-                 show_dipole_arrow=False, quick_svg_widget=False,
-                 chem_label_colors="cpk", chem_layout="match3d", chem_callback=None,
+                 show_dipole_arrow=False, quick_svg_widget=False, quick_widget_format="svg",
+                 quick_widget_crop=False, chem_label_colors="cpk", chem_layout="match3d", chem_callback=None,
                  ui_font_size=100, font_callback=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
@@ -1207,6 +1207,7 @@ class SettingsDialog(QDialog):
 
         self._build_general_tab(theme, restore_molecule, start_view=start_view, fast_render=fast_render,
                                 show_debug_menu=show_debug_menu, quick_svg_widget=quick_svg_widget,
+                                quick_widget_format=quick_widget_format, quick_widget_crop=quick_widget_crop,
                                 ui_font_size=ui_font_size)
         self._build_shortcuts_tab(shortcut_actions or {}, alt_shortcut_defaults or {})
         self._build_overlay_tab(bg_color, show_axes, show_principal_axes, axes_position, principal_axes_position,
@@ -1236,7 +1237,8 @@ class SettingsDialog(QDialog):
         layout.addLayout(btn_row)
 
     def _build_general_tab(self, theme, restore_molecule, start_view="3D", fast_render=False, show_debug_menu=False,
-                           quick_svg_widget=False, ui_font_size=100):
+                           quick_svg_widget=False, quick_widget_format="svg", quick_widget_crop=False,
+                           ui_font_size=100):
         page = QWidget()
         form = QFormLayout(page)
         form.setSpacing(8)
@@ -1250,7 +1252,29 @@ class SettingsDialog(QDialog):
         self._quick_svg_widget_cb = QCheckBox("Activated")
         self._quick_svg_widget_cb.setChecked(quick_svg_widget)
         self._quick_svg_widget_cb.toggled.connect(self._on_change)
-        form.addRow("Quick SVG export widget:", self._quick_svg_widget_cb)
+        form.addRow("Quick export widget:", self._quick_svg_widget_cb)
+
+        # The sidebar widget's favourite format (Quick Export, Ctrl+Shift+X, has its own)
+        self._quick_widget_format_combo = QComboBox()
+        for key, label, *_ in QUICK_WIDGET_FORMATS:
+            self._quick_widget_format_combo.addItem(label, key)
+        self._quick_widget_format_combo.setCurrentIndex(
+            max(0, self._quick_widget_format_combo.findData(quick_widget_format)))
+        self._quick_widget_format_combo.setToolTip("The file the sidebar's quick export widget drags out")
+        self._quick_widget_format_combo.setEnabled(quick_svg_widget)
+        self._quick_svg_widget_cb.toggled.connect(self._quick_widget_format_combo.setEnabled)
+        self._quick_widget_format_combo.currentIndexChanged.connect(self._on_change)
+        form.addRow("Quick export widget format:", self._quick_widget_format_combo)
+
+        self._quick_widget_area_combo = QComboBox()
+        self._quick_widget_area_combo.addItem("Full view", False)
+        self._quick_widget_area_combo.addItem("Fit to content (no margin)", True)
+        self._quick_widget_area_combo.setCurrentIndex(1 if quick_widget_crop else 0)
+        self._quick_widget_area_combo.setToolTip("Export the whole view, or only the box around the drawing")
+        self._quick_widget_area_combo.setEnabled(quick_svg_widget)
+        self._quick_svg_widget_cb.toggled.connect(self._quick_widget_area_combo.setEnabled)
+        self._quick_widget_area_combo.currentIndexChanged.connect(self._on_change)
+        form.addRow("Quick export widget area:", self._quick_widget_area_combo)
 
         self._start_view_combo = QComboBox()
         self._start_view_combo.addItems(["3D", "2D"])
@@ -1725,6 +1749,14 @@ class SettingsDialog(QDialog):
         return self._quick_svg_widget_cb.isChecked()
 
     @property
+    def quick_export_widget_format(self) -> str:
+        return self._quick_widget_format_combo.currentData() or "svg"
+
+    @property
+    def quick_export_widget_crop(self) -> bool:
+        return bool(self._quick_widget_area_combo.currentData())
+
+    @property
     def start_view(self) -> str:
         return self._start_view_combo.currentText()
 
@@ -1817,6 +1849,8 @@ class SettingsDialog(QDialog):
                     "start_view": self.start_view,
                     "fast_render": self.fast_render, "show_debug_menu": self.show_debug_menu,
                     "quick_svg_export_widget": self.quick_svg_export_widget,
+                    "quick_export_widget_format": self.quick_export_widget_format,
+                    "quick_export_widget_crop": self.quick_export_widget_crop,
                     "ui_font_size": self.ui_font_size}
         if section == "chem2d":
             return {"label_colors": self.chem_label_colors, "layout": self.chem_layout}
@@ -1861,6 +1895,8 @@ class SettingsDialog(QDialog):
             self._start_view_combo.setCurrentText("3D")
             self._fast_render_cb.setChecked(False)
             self._quick_svg_widget_cb.setChecked(False)
+            self._quick_widget_format_combo.setCurrentIndex(0)   # SVG
+            self._quick_widget_area_combo.setCurrentIndex(0)     # Full view
             self._font_size_spin.setValue(100)
         elif section == "chem2d":
             self._chem_label_combo.setCurrentIndex(0)
@@ -1909,6 +1945,8 @@ class SettingsDialog(QDialog):
                     "fast_render": data.get("fast_render", False),
                     "show_debug_menu": data.get("show_debug_menu", False),
                     "quick_svg_export_widget": data.get("quick_svg_export_widget", False),
+                    "quick_export_widget_format": data.get("quick_export_widget_format", "svg"),
+                    "quick_export_widget_crop": data.get("quick_export_widget_crop", False),
                     "ui_font_size": data.get("ui_font_size", 100),
                 },
                 "overlay": {
@@ -4568,60 +4606,343 @@ class ShortcutDialog(QDialog):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Quick SVG Export Dialog ────────────────────────────────────────────────────
+# Quick Export Dialog ────────────────────────────────────────────────────────
+
+# (label, extension, MIME type) of the formats Quick Export can drag out
+QUICK_EXPORT_FORMATS = [
+    ("SVG", ".svg", "image/svg+xml"),
+    ("PNG", ".png", "image/png"),
+    ("JPEG", ".jpg", "image/jpeg"),
+    ("PDF", ".pdf", "application/pdf"),
+]
+QUICK_EXPORT_BACKGROUNDS = [("transparent", "Transparent"), ("white", "White"), ("custom", "Custom")]
+
+# Formats offered for the sidebar's quick export widget (Settings → General):
+# (key, menu label, button label, extension, background or None: transparent)
+QUICK_WIDGET_FORMATS = [
+    ("svg", "SVG", "SVG", ".svg", None),
+    ("svg_white", "SVG, white background", "SVG", ".svg", "#ffffff"),
+    ("png", "PNG, transparent background", "PNG", ".png", None),
+    ("png_white", "PNG, white background", "PNG", ".png", "#ffffff"),
+    ("jpg", "JPEG", "JPEG", ".jpg", "#ffffff"),
+    ("pdf", "PDF", "PDF", ".pdf", None),
+    ("pdf_white", "PDF, white background", "PDF", ".pdf", "#ffffff"),
+]
+
+
+def _svg_with_background(svg_data: bytes, color: str) -> bytes:
+    """*svg_data* with a full-size rectangle of *color* painted under everything."""
+    text = svg_data.decode("utf-8")
+    m = re.search(r"<svg\b[^>]*>", text)
+    if not m:
+        return svg_data
+    vb = re.search(r'\bviewBox="([^"]*)"', m.group(0))
+    nums = vb.group(1).replace(",", " ").split() if vb else []
+    if len(nums) == 4:   # cover the viewBox, which need not start at 0, 0
+        x, y, w, h = nums
+        rect = f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}"/>'
+    else:
+        rect = f'<rect x="0" y="0" width="100%" height="100%" fill="{color}"/>'
+    return (text[:m.end()] + rect + text[m.end():]).encode("utf-8")
+
+
+def _svg_crop_to_content(svg_data: bytes) -> bytes:
+    """*svg_data* cut down to what is drawn in it (no empty margin).
+
+    The drawing (transparent background) is rendered at a few times its
+    size, and its root <svg> gets the width, height and viewBox of the box
+    around every visible pixel; it is returned unchanged if nothing is drawn.
+    """
+    renderer = QSvgRenderer(QByteArray(svg_data))
+    size = renderer.defaultSize()
+    if size.isEmpty():
+        return svg_data
+    vb = renderer.viewBoxF()
+    if vb.isEmpty():
+        vb = QRectF(0, 0, size.width(), size.height())
+    scale = max(1.0, min(4.0, 6000.0 / max(size.width(), size.height())))
+    img = _render_svg_to_image(svg_data, scale, None).convertToFormat(QImage.Format.Format_ARGB32)
+    ptr = img.constBits()
+    ptr.setsize(img.sizeInBytes())
+    rows = np.frombuffer(ptr, np.uint8).reshape(img.height(), img.bytesPerLine())
+    alpha = rows[:, :img.width() * 4].reshape(img.height(), img.width(), 4)[..., 3]
+    ys = np.flatnonzero(alpha.any(axis=1))
+    xs = np.flatnonzero(alpha.any(axis=0))
+    if not len(xs) or not len(ys):
+        return svg_data
+    sx, sy = img.width() / size.width(), img.height() / size.height()
+    x0, x1 = xs[0] / sx, (xs[-1] + 1) / sx           # in output px
+    y0, y1 = ys[0] / sy, (ys[-1] + 1) / sy
+    # Whole px, rounded out: renderers round a fractional size down and would clip the edge
+    x0, y0 = math.floor(x0), math.floor(y0)
+    x1, y1 = math.ceil(x1), math.ceil(y1)
+    ux, uy = vb.width() / size.width(), vb.height() / size.height()   # user units per px
+    text = svg_data.decode("utf-8")
+    m = re.search(r"<svg\b[^>]*>", text)
+    if not m:
+        return svg_data
+    tag = re.sub(r'\s(?:width|height|viewBox)="[^"]*"', "", m.group(0))
+    attrs = (f' width="{x1 - x0}" height="{y1 - y0}"'
+             f' viewBox="{vb.x() + x0 * ux:.3f} {vb.y() + y0 * uy:.3f} {(x1 - x0) * ux:.3f} {(y1 - y0) * uy:.3f}"')
+    tag = tag[:4] + attrs + tag[4:]
+    return (text[:m.start()] + tag + text[m.end():]).encode("utf-8")
+
+
+def _render_svg_to_image(svg_data: bytes, scale: float = 2.0, background=None) -> QImage:
+    """Rasterize *svg_data* at *scale* times its size over *background* (a color, or None: transparent)."""
+    renderer = QSvgRenderer(QByteArray(svg_data))
+    size = renderer.defaultSize()
+    if size.isEmpty():
+        size = QSize(1200, 900)
+    img = QImage(QSize(max(1, round(size.width() * scale)), max(1, round(size.height() * scale))),
+                 QImage.Format.Format_ARGB32)
+    img.fill(QColor(background) if background is not None else QColor(Qt.GlobalColor.transparent))
+    painter = QPainter(img)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        renderer.render(painter)
+    finally:
+        painter.end()
+    return img
+
+
+def _write_fitted_pdf(svg_data: bytes, path: str, background=None) -> None:
+    """Write *svg_data* as a one-page PDF the size of the drawing (no margins)."""
+    renderer = QSvgRenderer(QByteArray(svg_data))
+    size = renderer.defaultSize()
+    if size.isEmpty():
+        size = QSize(1200, 900)
+    pdf = QPdfWriter(path)
+    pdf.setResolution(72)   # 1 SVG px = 1 pt
+    pdf.setPageSize(QPageSize(QSizeF(size.width(), size.height()), QPageSize.Unit.Point, "",
+                              QPageSize.SizeMatchPolicy.ExactMatch))
+    pdf.setPageMargins(QMarginsF(0, 0, 0, 0))
+    painter = QPainter(pdf)
+    if not painter.isActive():
+        raise OSError(f"Could not write PDF file: {path}")
+    try:
+        target = QRectF(painter.viewport())
+        if background is not None:
+            painter.fillRect(target, QColor(background))
+        renderer.render(painter, target)
+    finally:
+        painter.end()
+    _fix_pdf_gradient_colorspace(path)
+
+
+def _write_quick_export(svg_data: bytes, path: str, ext: str, background=None, scale: float = 2.0,
+                        crop: bool = False) -> None:
+    """Write *svg_data* to *path* as *ext* (.svg, .png, .jpg or .pdf) over *background* (None: transparent).
+
+    With *crop*, only the drawn content is kept (see _svg_crop_to_content), not the whole view.
+    """
+    if crop:
+        svg_data = _svg_crop_to_content(svg_data)
+    if background is not None:
+        background = QColor(background)
+    if ext == ".svg":
+        if background is not None:
+            svg_data = _svg_with_background(svg_data, background.name())
+        with open(path, "wb") as f:
+            f.write(svg_data)
+    elif ext == ".pdf":
+        _write_fitted_pdf(svg_data, path, background)
+    else:
+        if ext == ".jpg" and background is None:
+            background = QColor("#ffffff")   # JPEG has no alpha
+        img = _render_svg_to_image(svg_data, scale, background)
+        if ext == ".jpg":
+            img = img.convertToFormat(QImage.Format.Format_RGB32)
+        if not img.save(path, quality=95 if ext == ".jpg" else -1):
+            raise OSError(f"Could not write image file: {path}")
+
 
 class QuickExportDialog(QDialog):
-    """A dialog with a draggable SVG target for drag-and-drop into external editors."""
+    """A dialog with a draggable target for drag-and-drop into other apps.
+
+    The dragged file is SVG, PNG, JPEG or PDF, over a transparent, white or
+    custom background (raster formats at a chosen scale); the choices are
+    remembered in the settings file.
+    """
 
     def __init__(self, canvas, parent=None):
         super().__init__(parent)
         self._canvas = canvas
+        self._tmp_dir = None
         self._tmp_path = None
-        self.setWindowTitle("Quick SVG Export")
-        self.setFixedSize(320, 220)
+        self.setWindowTitle("Quick Export")
+        self.setFixedWidth(340)
+
+        cfg = paths.read_json(CONFIG_FILE, {})
+        saved = cfg.get("quick_export", {}) if isinstance(cfg, dict) else {}
+        if not isinstance(saved, dict):
+            saved = {}
+        self._custom_color = QColor(saved.get("custom_color", "#ffffff"))
+        if not self._custom_color.isValid():
+            self._custom_color = QColor("#ffffff")
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 
-        lbl = QLabel("Drag the icon into Inkscape or another SVG editor:")
-        lbl.setWordWrap(True)
-        layout.addWidget(lbl)
+        form = QFormLayout()
+        self._format_combo = QComboBox()
+        for label, _ext, _mime in QUICK_EXPORT_FORMATS:
+            self._format_combo.addItem(label)
+        fmt_idx = next((i for i, f in enumerate(QUICK_EXPORT_FORMATS) if f[0] == saved.get("format")), 0)
+        self._format_combo.setCurrentIndex(fmt_idx)
+        form.addRow("Format:", self._format_combo)
 
-        self._drag_widget = _DragWidget(self._get_svg_path, self)
-        self._drag_widget.setFixedSize(120, 80)
+        bg_row = QHBoxLayout()
+        bg_row.setContentsMargins(0, 0, 0, 0)
+        self._bg_combo = QComboBox()
+        for key, label in QUICK_EXPORT_BACKGROUNDS:
+            self._bg_combo.addItem(label, key)
+        bg_idx = self._bg_combo.findData(saved.get("background", "transparent"))
+        self._bg_combo.setCurrentIndex(max(0, bg_idx))
+        bg_row.addWidget(self._bg_combo, 1)
+        self._color_btn = QPushButton()
+        self._color_btn.setFixedSize(28, 22)
+        self._color_btn.setToolTip("Pick the custom background colour")
+        self._color_btn.clicked.connect(self._pick_color)
+        bg_row.addWidget(self._color_btn)
+        form.addRow("Background:", bg_row)
+
+        self._scale_spin = QSpinBox()
+        self._scale_spin.setRange(1, 8)
+        self._scale_spin.setSuffix("×")
+        try:
+            self._scale_spin.setValue(int(saved.get("scale", 2)))
+        except (TypeError, ValueError):
+            self._scale_spin.setValue(2)
+        self._scale_spin.setToolTip("Pixels per view pixel, for PNG and JPEG")
+        self._scale_label = QLabel("Resolution:")
+        form.addRow(self._scale_label, self._scale_spin)
+
+        self._area_combo = QComboBox()
+        self._area_combo.addItem("Full view", False)
+        self._area_combo.addItem("Fit to content (no margin)", True)
+        self._area_combo.setCurrentIndex(1 if saved.get("crop") else 0)
+        self._area_combo.setToolTip("Export the whole view, or only the box around the drawing")
+        form.addRow("Area:", self._area_combo)
+        layout.addLayout(form)
+
+        self._drag_widget = _DragWidget(self._get_export_path, self)
+        self._drag_widget.setFixedSize(150, 80)
         layout.addWidget(self._drag_widget, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        note = QLabel("Note: in Inkscape, you may have to drag the molecule to see gradients.")
-        note.setObjectName("dim")
-        note.setWordWrap(True)
-        note.setStyleSheet(f"font-size:{_fs(10)}px;")
-        layout.addWidget(note)
+        self._note = QLabel()
+        self._note.setObjectName("dim")
+        self._note.setWordWrap(True)
+        self._note.setStyleSheet(f"font-size:{_fs(10)}px;")
+        layout.addWidget(self._note)
 
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.close)
         layout.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignCenter)
 
-    def _get_svg_path(self) -> str:
+        self._format_combo.currentIndexChanged.connect(self._on_options_changed)
+        self._bg_combo.currentIndexChanged.connect(self._on_options_changed)
+        self._scale_spin.valueChanged.connect(self._on_options_changed)
+        self._area_combo.currentIndexChanged.connect(self._on_options_changed)
+        self._update_controls()
+
+    # ── options ──────────────────────────────────────────────────────────────
+
+    def _format(self) -> tuple:
+        return QUICK_EXPORT_FORMATS[self._format_combo.currentIndex()]
+
+    def _background(self):
+        """The background color to paint (None: transparent)."""
+        key = self._bg_combo.currentData()
+        if key == "white":
+            return QColor("#ffffff")
+        if key == "custom":
+            return QColor(self._custom_color)
+        # JPEG has no alpha: transparent comes out white rather than black
+        return QColor("#ffffff") if self._format()[1] == ".jpg" else None
+
+    def _pick_color(self):
+        col = QColorDialog.getColor(self._custom_color, self, "Background Colour")
+        if col.isValid():
+            self._custom_color = col
+            self._bg_combo.setCurrentIndex(max(0, self._bg_combo.findData("custom")))
+            self._on_options_changed()
+
+    def _on_options_changed(self, *_):
+        self._update_controls()
+        try:
+            _update_config({"quick_export": {
+                "format": self._format()[0],
+                "background": self._bg_combo.currentData(),
+                "custom_color": self._custom_color.name(),
+                "scale": self._scale_spin.value(),
+                "crop": bool(self._area_combo.currentData()),
+            }})
+        except OSError:
+            pass   # still used for this dialog
+
+    def _update_controls(self):
+        label, ext, _mime = self._format()
+        raster = ext in (".png", ".jpg")
+        self._scale_spin.setEnabled(raster)
+        self._scale_label.setEnabled(raster)
+        self._color_btn.setStyleSheet(
+            f"QPushButton {{ background: {self._custom_color.name()}; border: 1px solid #888; border-radius: 3px; }}")
+        self._drag_widget.set_format(label)
+        if ext == ".svg":
+            note = "Drag into Inkscape or another SVG editor. In Inkscape, you may have to drag the molecule to see gradients."
+        elif ext == ".pdf":
+            note = "Drag into a document, a slide or Illustrator: a vector PDF the size of the view."
+        else:
+            size = self._drag_size_hint()
+            note = f"Drag into a document, a slide or a folder ({size})." if size else "Drag into a document, a slide or a folder."
+        if ext == ".jpg" and self._bg_combo.currentData() == "transparent":
+            note += " JPEG has no transparency: the background is white."
+        self._note.setText(note)
+
+    def _drag_size_hint(self) -> str:
+        svg_data = self._canvas.get_svg_bytes(export_mode=True)
+        if self._area_combo.currentData():
+            svg_data = _svg_crop_to_content(svg_data)
+        renderer = QSvgRenderer(QByteArray(svg_data))
+        size = renderer.defaultSize()
+        if size.isEmpty():
+            return ""
+        s = self._scale_spin.value()
+        return f"{round(size.width() * s)} × {round(size.height() * s)} px"
+
+    # ── export ───────────────────────────────────────────────────────────────
+
+    def _remove_tmp(self):
+        if self._tmp_path and os.path.exists(self._tmp_path):
+            try:
+                os.unlink(self._tmp_path)
+            except OSError:
+                pass
+        self._tmp_path = None
+
+    def _get_export_path(self) -> str:
         # Re-render every drag rather than caching: the canvas' appearance
         # (colors, legend, etc.) can change while this dialog stays open.
-        if self._tmp_path and os.path.exists(self._tmp_path):
-            try:
-                os.unlink(self._tmp_path)
-            except OSError:
-                pass
-        svg_data = self._canvas.get_svg_bytes(export_mode=True)
-        with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as f:
-            f.write(svg_data)
-            self._tmp_path = f.name
-        return self._tmp_path
+        self._remove_tmp()
+        if not self._tmp_dir or not os.path.isdir(self._tmp_dir):
+            self._tmp_dir = tempfile.mkdtemp(prefix="molvector_export_")
+        _label, ext, _mime = self._format()
+        mol = getattr(self._canvas, "molecule", None)
+        name = get_safe_filename(getattr(mol, "name", "") or "molecule") or "molecule"
+        path = os.path.join(self._tmp_dir, f"{name}_view{ext}")
+        _write_quick_export(self._canvas.get_svg_bytes(export_mode=True), path, ext,
+                            self._background(), self._scale_spin.value(),
+                            crop=bool(self._area_combo.currentData()))
+        self._tmp_path = path
+        return path
 
     def closeEvent(self, event):
-        if self._tmp_path and os.path.exists(self._tmp_path):
-            try:
-                os.unlink(self._tmp_path)
-            except OSError:
-                pass
-            self._tmp_path = None
+        self._remove_tmp()
+        if self._tmp_dir:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
         super().closeEvent(event)
 
 
@@ -5161,7 +5482,7 @@ class CatalogDialog(QDialog):
 class _DragWidget(QPushButton):
     """A draggable pushbutton that initiates a file drag on mouse move."""
 
-    def __init__(self, get_svg_path_cb, parent=None):
+    def __init__(self, get_path_cb, parent=None):
         super().__init__("", parent)
         # "SVG [export icon] (drag)", as labels the mouse goes through to the button
         row = QHBoxLayout(self)
@@ -5175,11 +5496,17 @@ class _DragWidget(QPushButton):
             lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             row.addWidget(lbl)
         row.addStretch()
-        self._get_svg_path = get_svg_path_cb
+        self._get_path = get_path_cb
         self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
         self.setToolTip("Drag this into an SVG editor")
         self._styled_theme = None
         self._apply_theme_style()
+
+    def set_format(self, label: str):
+        """Show *label* (SVG, PNG, …) as the dragged format."""
+        self._title.setText(label)
+        self.setToolTip("Drag this into an SVG editor" if label == "SVG"
+                        else f"Drag this {label} into another app or a folder")
 
     def _theme_name(self) -> str:
         """The theme of the window this button lives in (light until it is placed)."""
@@ -5240,13 +5567,20 @@ class _DragWidget(QPushButton):
         if (event.position().toPoint() - self._drag_start).manhattanLength() < QApplication.startDragDistance():
             return
 
-        svg_path = self._get_svg_path()
+        try:
+            path = self._get_path()
+        except Exception as e:
+            _log_error("Quick export failed", e)
+            return
+        ext = os.path.splitext(path)[1].lower()
+        mime_type = next((m for _l, e, m in QUICK_EXPORT_FORMATS if e == ext), "application/octet-stream")
 
         mime = QMimeData()
-        mime.setUrls([QUrl.fromLocalFile(svg_path)])
-
-        with open(svg_path, "rb") as f:
-            mime.setData("image/svg+xml", f.read())
+        mime.setUrls([QUrl.fromLocalFile(path)])
+        with open(path, "rb") as f:
+            mime.setData(mime_type, f.read())
+        if ext in (".png", ".jpg"):
+            mime.setImageData(QImage(path))   # for apps that take a dropped picture, not a file
 
         drag = QDrag(self)
         drag.setMimeData(mime)
@@ -7439,7 +7773,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act_export)
         self._shortcut_actions["export_view"] = act_export
 
-        act_quick_svg = QAction("Quick SVG E&xport…", self)
+        act_quick_svg = QAction("Quick E&xport…", self)
         act_quick_svg.setShortcut(_mod("Ctrl+Shift+X"))
         act_quick_svg.triggered.connect(self._quick_svg_export)
         file_menu.addAction(act_quick_svg)
@@ -8122,9 +8456,10 @@ class MainWindow(QMainWindow):
         # Quick SVG export drag widget (toggle in Settings > General)
         self._quick_svg_tmp_path: Optional[str] = None
         self._quick_svg_widget_enabled = False
+        self._quick_widget_format = "svg"   # a QUICK_WIDGET_FORMATS key (Settings → General)
+        self._quick_widget_crop = False     # fit to content rather than the full view
         self._quick_svg_drag = _DragWidget(self._get_quick_svg_path, sidebar)
         self._quick_svg_drag.setFixedHeight(52)
-        self._quick_svg_drag.setToolTip("Drag the current view into an SVG editor")
         self._quick_svg_drag.hide()
         sl.addWidget(self._quick_svg_drag)
 
@@ -9511,22 +9846,36 @@ class MainWindow(QMainWindow):
         dlg = QuickExportDialog(self._export_canvas(), self)
         dlg.show()
 
+    def _quick_widget_preset(self) -> tuple:
+        """The QUICK_WIDGET_FORMATS entry of the sidebar widget's format (SVG if unknown)."""
+        key = getattr(self, "_quick_widget_format", "svg")
+        return next((f for f in QUICK_WIDGET_FORMATS if f[0] == key), QUICK_WIDGET_FORMATS[0])
+
     def _get_quick_svg_path(self) -> str:
-        """Write the current canvas view to a temp SVG file for the sidebar drag widget."""
+        """Write the current canvas view to a temp file, in the favourite format, for the sidebar drag widget."""
+        _key, _label, _button, ext, background = self._quick_widget_preset()
         svg_data = self._export_canvas().get_svg_bytes(export_mode=True)
         if self._quick_svg_tmp_path and os.path.exists(self._quick_svg_tmp_path):
             try:
                 os.unlink(self._quick_svg_tmp_path)
             except OSError:
                 pass
-        with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as f:
-            f.write(svg_data)
-            self._quick_svg_tmp_path = f.name
-        return self._quick_svg_tmp_path
+        tmp_dir = getattr(self, "_quick_svg_tmp_dir", None)
+        if not tmp_dir or not os.path.isdir(tmp_dir):
+            tmp_dir = self._quick_svg_tmp_dir = tempfile.mkdtemp(prefix="molvector_export_")
+        name = get_safe_filename(self._canvas.molecule.name if self._canvas.molecule else "") or "molecule"
+        path = os.path.join(tmp_dir, f"{name}_view{ext}")
+        _write_quick_export(svg_data, path, ext, background, crop=getattr(self, "_quick_widget_crop", False))
+        self._quick_svg_tmp_path = path
+        return path
 
     def _update_quick_svg_widget(self):
-        """Show/hide the sidebar Quick SVG export drag widget per the current setting."""
+        """Show/hide the sidebar quick export drag widget, in its format, per the current settings."""
         enabled = bool(getattr(self, "_quick_svg_widget_enabled", False))
+        _key, label, button, ext, _bg = self._quick_widget_preset()
+        self._quick_svg_drag.set_format(button)
+        self._quick_svg_drag.setToolTip("Drag the current view into an SVG editor" if ext == ".svg"
+                                        else f"Drag the current view ({label}) into another app or a folder")
         self._quick_svg_drag.setVisible(enabled and self._canvas.molecule is not None)
 
     def _edit_shortcuts(self):
@@ -10937,6 +11286,8 @@ class MainWindow(QMainWindow):
             self._canvas._fast_render = g.get("fast_render", False)
             self._show_debug_menu = g.get("show_debug_menu", False)
             self._quick_svg_widget_enabled = g.get("quick_svg_export_widget", False)
+            self._quick_widget_format = g.get("quick_export_widget_format", "svg")
+            self._quick_widget_crop = bool(g.get("quick_export_widget_crop", False))
             self._update_quick_svg_widget()
             self._apply_ui_font_size(g.get("ui_font_size", 100))
         if a:
@@ -11080,6 +11431,8 @@ class MainWindow(QMainWindow):
         restore = cfg.get("general", {}).get("restore_molecule", False)
         show_debug = cfg.get("general", {}).get("show_debug_menu", False)
         quick_svg_widget = getattr(self, "_quick_svg_widget_enabled", False)
+        orig_quick_widget_format = getattr(self, "_quick_widget_format", "svg")
+        orig_quick_widget_crop = getattr(self, "_quick_widget_crop", False)
         start_view_pref = getattr(self, "_start_view_pref", "3D")
         orig = (self._current_theme, self._canvas.background,
                 self._canvas.atom_scale, self._canvas.bond_width_px,
@@ -11151,7 +11504,8 @@ class MainWindow(QMainWindow):
             restore_molecule=orig[17],
             fast_render=orig[18],
             show_debug_menu=orig[19],
-            quick_svg_widget=orig[20],
+            quick_svg_widget=orig[20], quick_widget_format=orig_quick_widget_format,
+            quick_widget_crop=orig_quick_widget_crop,
             shortcut_actions=self._shortcut_actions,
             alt_shortcut_defaults=alt_defaults,
             live_callback=_live_update, parent=self,
@@ -11189,6 +11543,8 @@ class MainWindow(QMainWindow):
             self._canvas._fast_render = dlg.fast_render
             self._show_debug_menu = dlg.show_debug_menu
             self._quick_svg_widget_enabled = dlg.quick_svg_export_widget
+            self._quick_widget_format = dlg.quick_export_widget_format
+            self._quick_widget_crop = dlg.quick_export_widget_crop
             self._start_view_pref = dlg.start_view
             self._chem_canvas.label_color_mode = dlg.chem_label_colors
             self._chem_canvas.set_layout_mode(dlg.chem_layout)
@@ -11287,6 +11643,8 @@ class MainWindow(QMainWindow):
                 os.unlink(self._quick_svg_tmp_path)
             except OSError:
                 pass
+        if getattr(self, "_quick_svg_tmp_dir", None):
+            shutil.rmtree(self._quick_svg_tmp_dir, ignore_errors=True)
         super().closeEvent(event)
 
     def _edit_atom_colors(self):
