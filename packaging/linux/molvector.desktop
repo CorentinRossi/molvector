@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Molvector
+Comment=Interactive 3D Molecule Viewer and Builder
+Exec=Molvector %f
+Icon=molvector
+Categories=Science;Chemistry;Education;
+MimeType=chemical/x-xyz;chemical/x-pdb;chemical/x-mdl-molfile;
+Terminal=false
