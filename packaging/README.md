@@ -18,7 +18,7 @@ All builds bundle RDKit, OpenBabel and matplotlib.
 1. Bump `version` in `pyproject.toml` and commit.
 2. Tag and push:
    ```bash
-   git tag v1.13.2 && git push origin v1.13.2
+   git tag v1.13.3 && git push origin v1.13.3
    ```
 3. The workflow builds every platform, runs `Molvector --selftest` on each, and
    publishes a GitHub Release with the files and `SHA256SUMS.txt`.
@@ -52,7 +52,7 @@ packaging/macos/build_dmg.sh dist/Molvector-macOS-arm64.dmg
 On Linux, run `dist/Molvector/Molvector --selftest`, then
 `packaging/linux/build_appimage.sh dist/Molvector-Linux-x86_64.AppImage`.
 On Windows, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
-`iscc /DAppVersion=1.13.2 packaging\windows\molvector.iss`.
+`iscc /DAppVersion=1.13.3 packaging\windows\molvector.iss`.
 
 ## Code signing
 

@@ -1,6 +1,6 @@
 ; Inno Setup script: turns dist\Molvector\ into a Windows installer.
 ;
-;   iscc /DAppVersion=1.13.2 /DOutputName=Molvector-Windows-x64 packaging\windows\molvector.iss
+;   iscc /DAppVersion=1.13.3 /DOutputName=Molvector-Windows-x64 packaging\windows\molvector.iss
 ;
 ; Run from the repository root after pyinstaller.  Installs per user by default
 ; (no admin prompt); the user can choose "install for all users" instead.
