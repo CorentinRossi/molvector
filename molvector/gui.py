@@ -21,6 +21,7 @@ Selection mode (S):
   Drag atom          Move selected atoms (rigidly; the rest stays put)
   Alt/Ctrl+drag      Rotate selected atoms about their centroid
   Alt/Ctrl+Shift+drag  ... in the screen plane
+  Set bond length    Distance between the 2 selected atoms (toolbar button)
 
 Combining molecules:
   Edit > Copy / Paste Atoms   Paste adds the atoms beside the molecule as a new group
@@ -76,7 +77,7 @@ from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtCore import (
     Qt, QByteArray, QPoint, QPointF, pyqtSignal, pyqtProperty, QTimer, QSize, QRect, QRectF,
     QUrl, QMimeData, QEvent, QObject, QThread, QProcess, QProcessEnvironment, QPropertyAnimation, QEasingCurve,
-    QLoggingCategory, QSizeF, QMarginsF,
+    QLoggingCategory, QSizeF, QMarginsF, QLocale,
 )
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QPalette, QFont, QCursor, QIcon, QPixmap, QImage, QPainter, QFontDatabase, QIconEngine, QPainterPath, QPdfWriter, QPageSize, QKeySequence, QDesktopServices, QTextCursor, QPen, QLinearGradient, QBrush
 from PyQt6.QtGui import QDrag, QMouseEvent
@@ -107,6 +108,7 @@ from molvector.render import (
     SEQUENTIAL_NUMBERING, atom_numberings, atom_number_labels,
     FRAGMENT_MIME, molecule_groups, group_atoms, unique_group_name, regroup, delete_atoms,
     connected_atoms, fragment_to_dict, fragment_from_dict, merge_fragment, rigid_transform,
+    set_atom_distance,
 )
 from molvector.chemvector import (ChemCanvas, paint_svg_unscaled, HAS_RDKIT, check_aromaticity, find_stereocenters, alt_click, ALT_CLICK_HINT,
                                   best_fit_plane_normal, face_plane_rotation)
@@ -921,6 +923,21 @@ class ViewModeToggle(QAbstractButton):
         )
         p.setBrush(QColor("#d8d8d8"))
         p.drawRoundedRect(thumb_rect, radius - 1.0, radius - 1.0)
+
+
+class _LengthSpinBox(QDoubleSpinBox):
+    """A spin box taking "1.8" and "1,8" alike. In a decimal-comma locale the
+    stock one drops the dot as it is typed: 1.8 would become 18."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+
+    def validate(self, text, pos):
+        return super().validate(text.replace(",", "."), pos)
+
+    def valueFromText(self, text):
+        return super().valueFromText(text.replace(",", "."))
 
 
 class ViewSwitch(QFrame):
@@ -8402,6 +8419,12 @@ class MainWindow(QMainWindow):
             btn.setText(label)
             btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self._selection_toolbar.addWidget(btn)
+        self._selection_toolbar.addSeparator()
+        self._act_bond_length = QAction("Set bond length", self)
+        self._act_bond_length.setToolTip(
+            "Set the distance between the 2 selected atoms, keeping the bond's direction")
+        self._act_bond_length.triggered.connect(self._set_bond_length)
+        self._selection_toolbar.addAction(self._act_bond_length)
         self.addToolBar(self._selection_toolbar)
         self._selection_toolbar.setVisible(False)
 
@@ -11304,6 +11327,61 @@ class MainWindow(QMainWindow):
         if need > 1.0:
             pct = max(self._zoom_slider.minimum(), int(c._zoom * 100 / need))
             self._zoom_slider.setValue(pct)
+
+    def _set_bond_length(self):
+        """Ask for the distance between the two selected atoms and apply it."""
+        from PyQt6.QtWidgets import QDialogButtonBox
+        sel = self._selected_indices()
+        if len(sel) != 2:
+            self.show_notification("Select exactly 2 atoms to set their bond length.", "warning")
+            return
+        mol = self._canvas.molecule
+        a, b = (mol.atoms[i] for i in sel)
+        old = float(np.linalg.norm(a.pos - b.pos))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Set Bond Length")
+        lay = QVBoxLayout(dlg)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(f"{a.element}{sel[0] + 1}–{b.element}{sel[1] + 1} length:"))
+        spin = _LengthSpinBox()
+        spin.setRange(0.1, 1000.0)
+        spin.setDecimals(3)
+        spin.setSingleStep(0.01)
+        spin.setSuffix(" Å")
+        spin.setValue(old)
+        spin.selectAll()
+        row.addWidget(spin)
+        lay.addLayout(row)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+        spin.setFocus()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        length = spin.value()
+        if length == round(old, spin.decimals()):
+            return   # unchanged as displayed: no undo step
+        if old < 1e-6:
+            self.show_notification("The two atoms are at the same position, so the bond has no direction.", "warning")
+            return
+
+        self._save_history()
+        for pane in self._panes_showing(mol):
+            pane.canvas.lock_view_origin()   # the atoms that stay put stay put on screen too
+        kept = set_atom_distance(mol, *sel, length)
+        msg = (f"Bond length set: {old:.3f} → {length:.3f} Å "
+               f"({'all angles kept' if kept else 'neighboring angles changed'}).")
+        if self._chem_mode:
+            # Keep the 2D drawing (and its selection), unless it is a
+            # projection of the 3D geometry
+            if self._chem_canvas.layout_mode == "match3d":
+                self._chem_canvas.regenerate_layout(keep_view=True)
+            self._on_chem_structure_changed()
+            self._status.showMessage(msg)
+        else:
+            self._after_atoms_edit(msg)
 
     def _delete_selected_atoms(self):
         if not self._need_3d("delete atoms"):

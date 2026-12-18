@@ -2029,6 +2029,42 @@ def connected_atoms(mol: "Molecule", start: int) -> List[int]:
     return sorted(seen)
 
 
+def set_atom_distance(mol: "Molecule", i: int, j: int, length: float) -> bool:
+    """Set the distance between atoms *i* and *j* to *length* Å, keeping the
+    direction from one to the other.
+
+    Where the i-j bond is all that links them (or nothing does), the smaller
+    side slides along it as one rigid body: every angle is kept.  Where they
+    are also linked through other atoms (a ring, or not bonded directly),
+    each moves half the way with whatever hangs on it alone, and the angles
+    of the atoms linking them change.  Returns whether all angles were kept.
+    Raises ValueError if the atoms are at the same point."""
+    axis = mol.atoms[j].pos - mol.atoms[i].pos
+    dist = float(np.linalg.norm(axis))
+    if dist < 1e-6:
+        raise ValueError("The two atoms are at the same position, so the bond has no direction.")
+    shift = axis * (length / dist - 1.0)
+
+    def bonded_without(start, dropped):
+        return set(connected_atoms(Molecule("", atoms=mol.atoms, bonds=[b for b in mol.bonds if not dropped(b)]), start))
+
+    pair = {i, j}
+    side_i = bonded_without(i, lambda b: {b.i, b.j} == pair)
+    side_j = bonded_without(j, lambda b: {b.i, b.j} == pair)
+    if j not in side_i:
+        if len(side_i) < len(side_j):
+            rigid_transform(mol, side_i, shift=-shift)
+        else:
+            rigid_transform(mol, side_j, shift=shift)
+        return True
+    # What can't reach the other atom except through this one moves with it
+    hang_i = side_i - bonded_without(j, lambda b: i in (b.i, b.j))
+    hang_j = side_j - bonded_without(i, lambda b: j in (b.i, b.j))
+    rigid_transform(mol, hang_i, shift=-shift / 2)
+    rigid_transform(mol, hang_j, shift=shift / 2)
+    return False
+
+
 _FRAGMENT_ATOM_FIELDS = ("color", "label_color", "label_bold", "show_h", "stereo_mark", "charge", "group")
 
 
